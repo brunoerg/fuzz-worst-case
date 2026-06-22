@@ -1,0 +1,12 @@
+[package]
+name = "fuzz-worst-case"
+version = "0.1.0"
+edition = "2021"
+description = "Rewrite a Bitcoin Core fuzz harness so its FuzzedDataProvider calls take worst-case (most expensive) values."
+
+[[bin]]
+name = "fuzz-worst-case"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 2
