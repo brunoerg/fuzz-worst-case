@@ -1335,7 +1335,10 @@ mod tests {
     fn record_renames_the_pinned_calls() {
         assert_recorded("x = a->b.ConsumeBool();", "x = a->b.PinBool();");
         assert_recorded("x = p.ConsumeIntegral<int>();", "x = p.PinIntegral<int>();");
-        assert_recorded("x = p.ConsumeIntegralInRange<F<a, b>>(0, f(1));", "x = p.PinIntegralInRange<F<a, b>>(0, f(1));");
+        assert_recorded(
+            "x = p.ConsumeIntegralInRange<F<a, b>>(0, f(1));",
+            "x = p.PinIntegralInRange<F<a, b>>(0, f(1));",
+        );
         assert_recorded("x = p.ConsumeIntegralInRange(a, b);", "x = p.PinIntegralInRange(a, b);");
         assert_recorded("x = p.ConsumeFloatingPoint<float>();", "x = p.PinFloatingPoint<float>();");
         assert_recorded("x = p.ConsumeEnum<E>();", "x = p.PinEnum<E>();");

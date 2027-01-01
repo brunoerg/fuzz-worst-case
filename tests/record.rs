@@ -55,7 +55,9 @@ impl Harness {
 
         let source = repo().join(format!("tests/harness/{name}.cpp"));
         let rewrite = |args: &[&str]| {
-            succeed(Command::new(env!("CARGO_BIN_EXE_fuzz-worst-case")).args(args).arg(&source).current_dir(&harness.0));
+            succeed(
+                Command::new(env!("CARGO_BIN_EXE_fuzz-worst-case")).args(args).arg(&source).current_dir(&harness.0),
+            );
         };
         rewrite(&["-o", "rewritten.cpp"]);
         rewrite(&["--record", "-o", "record.cpp"]);
