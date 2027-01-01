@@ -327,23 +327,29 @@ impl<'a> Source<'a> {
     }
 
     /// Split the tokens inside a `(...)` on top-level commas.
+    ///
+    /// A `<` after a name is taken as a template bracket if it has a matching
+    /// `>` before the end. That can misread `a < b, c > d` as one argument, but
+    /// the caller then sees the wrong number of arguments and skips the call.
     fn split_args(&self, inner: Range<usize>) -> Vec<Range<usize>> {
         if inner.is_empty() {
             return Vec::new();
         }
         let mut parts = Vec::new();
-        let mut depth = 0i32;
         let mut start = inner.start;
-        for i in inner.clone() {
+        let mut i = inner.start;
+        while i < inner.end {
             match self.text(i) {
-                "(" | "[" | "{" => depth += 1,
-                ")" | "]" | "}" => depth -= 1,
-                "," if depth == 0 => {
+                // `inner` is balanced, so the closing one is always found.
+                "(" | "[" | "{" => i = self.match_delim(i).unwrap_or(i),
+                "<" if i > inner.start && self.toks[i - 1].is_ident => i = self.match_angle(i).unwrap_or(i),
+                "," => {
                     parts.push(start..i);
                     start = i + 1;
                 }
                 _ => {}
             }
+            i += 1;
         }
         parts.push(start..inner.end);
         parts
@@ -852,6 +858,51 @@ mod tests {
             "x = fdp.ConsumeIntegralInRange<int>(0,\n#ifdef A\n  1\n#else\n  2\n#endif\n);",
             &["preprocessor directive"],
         );
+    }
+
+    #[test]
+    fn commas_in_template_arguments_do_not_split() {
+        assert_eq!(
+            t("x = fdp.ConsumeIntegralInRange<int>(0, std::tuple_size<std::pair<int, int>>::value);"),
+            "x = static_cast<int>(std::tuple_size<std::pair<int, int>>::value);"
+        );
+        assert_eq!(
+            t("x = fdp.ConsumeIntegralInRange<int>(F<a, b>(), G<c, (d > e)>::v - 1);"),
+            "x = static_cast<int>(G<c, (d > e)>::v - 1);"
+        );
+        assert_eq!(t("LIMITED_WHILE(a < b && c.size() > 0, 10) {}"), "LIMITED_WHILE(true, 10) {}");
+        assert_eq!(t("LIMITED_WHILE(a < b, 1 << 4) {}"), "LIMITED_WHILE(true, 1 << 4) {}");
+    }
+
+    #[test]
+    fn comments_in_arguments_do_not_split() {
+        assert_eq!(
+            t("x = fdp.ConsumeIntegralInRange<int>(/* min, */ 0, /*max=*/9 /* a, b */);"),
+            "x = static_cast<int>(9);"
+        );
+        // A trailing line comment must not swallow the closing parenthesis.
+        assert_eq!(
+            t("x = fdp.ConsumeIntegralInRange<int>(0, // low, \")\"\n  9 // it's high, )\n);"),
+            "x = static_cast<int>(9);"
+        );
+        assert_eq!(t("LIMITED_WHILE(x /* a, b */, 10) {}"), "LIMITED_WHILE(true, 10) {}");
+    }
+
+    #[test]
+    fn unexpected_argument_counts_are_skipped() {
+        for (src, count) in [
+            ("x = fdp.ConsumeBool(1);", 1),
+            ("x = fdp.ConsumeIntegral<int>(1, 2);", 2),
+            ("x = fdp.ConsumeIntegralInRange<int>(1);", 1),
+            ("x = fdp.ConsumeIntegralInRange<int>(F<a, b>());", 1),
+            ("x = fdp.ConsumeIntegralInRange<int>(1, 2, 3);", 3),
+            ("LIMITED_WHILE(x) {}", 1),
+            ("LIMITED_WHILE(x, 1, 2) {}", 3),
+            ("LIMITED_WHILE(a < b, c > d) {}", 1),
+        ] {
+            assert_skipped(src, &[&format!("found {count}")]);
+        }
+        assert_skipped("x = fdp.ConsumeIntegralInRange<int>(0, );", &["empty argument"]);
     }
 
     #[test]
