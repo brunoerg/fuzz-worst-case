@@ -109,3 +109,18 @@ fn skipped_calls_are_reported_on_stderr() {
         stderr(&out)
     );
 }
+
+#[test]
+fn pinned_calls_that_skip_work_are_reported_on_stderr() {
+    let dir = TempDir::new("pinned");
+    dir.file("h.cpp", "int a;\nif (fdp.ConsumeBool()) return;\n");
+    let out = run(&dir, &["h.cpp"]);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"int a;\nif (true) return;\n");
+    assert!(
+        stderr(&out).contains("h.cpp:2: warning: ConsumeBool pinned to true: selects the `return`"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(stderr(&run(&dir, &["-q", "h.cpp"])), "");
+}

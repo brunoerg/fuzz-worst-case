@@ -37,9 +37,17 @@ struct Replacement {
     new: String,
 }
 
-/// A call that looks transformable but was left unchanged.
+#[derive(Debug, PartialEq)]
+enum WarningKind {
+    /// A call that looks transformable but was left unchanged.
+    Skipped,
+    /// A call that was pinned, which may not give the worst case.
+    Pinned,
+}
+
 #[derive(Debug)]
-struct Skipped {
+struct Warning {
+    kind: WarningKind,
     line: usize,
     what: String,
     reason: String,
@@ -67,7 +75,8 @@ OPTIONS:\n\
     -h, --help            Show this help\n\
 \n\
 With no -o/-i the rewritten harness is printed to stdout and the report to stderr.\n\
-Calls that should have been rewritten but were not are reported as warnings."
+Calls that should have been rewritten but were not are reported as warnings, and\n\
+so are calls whose pinned value may not give the worst case."
     );
 }
 
@@ -511,17 +520,93 @@ impl<'a> Source<'a> {
         }
         checks
     }
+
+    /// Token past the statement starting at token `i`. An unbraced statement is
+    /// taken to end at its first `;`.
+    fn statement_end(&self, mut i: usize) -> Option<usize> {
+        if self.text(i) == "{" {
+            return Some(self.match_delim(i)? + 1);
+        }
+        while i < self.toks.len() {
+            match self.text(i) {
+                "(" | "[" | "{" => i = self.match_delim(i)?,
+                ";" => return Some(i + 1),
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// The keyword that leaves the enclosing block, if the statement at token
+    /// `i` starts with one.
+    fn leading_jump(&self, mut i: usize) -> Option<&'a str> {
+        while self.text(i) == "{" {
+            i += 1;
+        }
+        let word = self.text(i);
+        matches!(word, "continue" | "return" | "break" | "goto" | "throw" | "co_return").then_some(word)
+    }
+
+    /// Warnings about the ConsumeBool() calls that decide the `if` at token
+    /// `name`, for the case that they are pinned to true.
+    fn if_warnings(&self, name: usize) -> Option<Vec<(usize, String)>> {
+        let close = self.match_delim(name + 1).filter(|_| self.text(name + 1) == "(")?;
+        let mut body = close + 1;
+        while self.text(body) == "[" {
+            body = self.match_delim(body)? + 1; // [[likely]]
+        }
+        let jump = self.leading_jump(body);
+        let other = self.statement_end(body).filter(|&e| self.text(e) == "else").map(|e| e + 1);
+        let other_jump = other.and_then(|o| self.leading_jump(o));
+
+        let calls = self.deciding_bools(name + 2..close);
+        let warnings = calls.into_iter().filter_map(|(call, positive)| {
+            let reason = match (positive, jump, other) {
+                (true, Some(jump), _) => format!("selects the `{jump}`, which skips work"),
+                (false, None, None) => "the body of this `if` is skipped".to_string(),
+                (false, None, Some(_)) => format!("selects the `{}`, which skips work", other_jump?),
+                _ => return None,
+            };
+            Some((call, reason))
+        });
+        Some(warnings.collect())
+    }
+
+    /// The ConsumeBool() calls that are whole terms of a condition, with the
+    /// flag of `condition_terms`.
+    fn deciding_bools(&self, mut cond: Range<usize>) -> Vec<(usize, bool)> {
+        // `if (init; cond)`
+        let mut i = cond.start;
+        while i < cond.end {
+            match self.text(i) {
+                "(" | "[" | "{" => i = self.match_delim(i).unwrap_or(i),
+                ";" => cond.start = i + 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        let terms = self.condition_terms(cond, true).into_iter();
+        terms
+            .filter_map(|(term, positive)| match self.leading_call(&term, "ConsumeBool")? {
+                (call, rest) if rest.is_empty() => Some((call, positive)),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 /// Rewrite `src`, returning the new source, the replacements made, and the
-/// calls that look transformable but were left unchanged.
-fn transform(src: &str) -> (String, Vec<Replacement>, Vec<Skipped>) {
+/// warnings: calls that look transformable but were left unchanged, and pinned
+/// calls that may not give the worst case.
+fn transform(src: &str) -> (String, Vec<Replacement>, Vec<Warning>) {
     let (toks, unterminated) = tokenize(src);
     let source = Source { src, toks };
     let mut out = String::with_capacity(src.len() + 64);
     let mut reps: Vec<Replacement> = Vec::new();
-    let mut skips: Vec<Skipped> = Vec::new();
-    let skip = |i: usize, reason: &str| Skipped {
+    let mut warnings: Vec<Warning> = Vec::new();
+    let warning = |kind: WarningKind, i: usize, reason: &str| Warning {
+        kind,
         line: source.toks[i].line,
         what: source.text(i).to_string(),
         reason: reason.to_string(),
@@ -531,7 +616,11 @@ fn transform(src: &str) -> (String, Vec<Replacement>, Vec<Skipped>) {
     let mut i = 0usize;
     let mut loop_cond = 0..0; // condition of the last LIMITED_WHILE
     let mut input_checks: HashMap<usize, Rewrite> = HashMap::new();
+    let mut pin_warnings: HashMap<usize, String> = HashMap::new(); // by token of the call
     while i < source.toks.len() {
+        if source.text(i) == "if" {
+            pin_warnings.extend(source.if_warnings(i).unwrap_or_default());
+        }
         let in_loop_cond = loop_cond.contains(&i);
         if !source.is_candidate(i) && !(in_loop_cond && source.text(i) == "remaining_bytes") {
             i += 1;
@@ -580,13 +669,16 @@ fn transform(src: &str) -> (String, Vec<Replacement>, Vec<Skipped>) {
                     old: src[start..end].to_string(),
                     new: rw.new,
                 });
+                if let Some(reason) = pin_warnings.remove(&i) {
+                    warnings.push(warning(WarningKind::Pinned, i, &reason));
+                }
                 for k in rw.kept.filter(|&k| source.is_candidate(k)) {
-                    skips.push(skip(k, "nested in an argument of a rewritten call"));
+                    warnings.push(warning(WarningKind::Skipped, k, "nested in an argument of a rewritten call"));
                 }
                 i = rw.last + 1;
             }
             Err(reason) => {
-                skips.push(skip(i, &reason));
+                warnings.push(warning(WarningKind::Skipped, i, &reason));
                 i += 1;
             }
         }
@@ -594,16 +686,17 @@ fn transform(src: &str) -> (String, Vec<Replacement>, Vec<Skipped>) {
     out.push_str(&src[copied..]);
 
     if let Some(line) = unterminated {
-        skips.push(Skipped {
+        warnings.push(Warning {
+            kind: WarningKind::Skipped,
             line,
             what: "rest of file".to_string(),
             reason: "unterminated string or char literal".to_string(),
         });
     }
-    (out, reps, skips)
+    (out, reps, warnings)
 }
 
-fn print_report(reps: &[Replacement], skips: &[Skipped], path: &str) {
+fn print_report(reps: &[Replacement], warnings: &[Warning], path: &str) {
     if reps.is_empty() {
         eprintln!("fuzz-worst-case: no replacements in {path}");
     } else {
@@ -614,8 +707,12 @@ fn print_report(reps: &[Replacement], skips: &[Skipped], path: &str) {
         let new = collapse_ws(&r.new);
         eprintln!("  L{:<5} {}  ->  {}", r.line, truncate(&old, 60), truncate(&new, 60));
     }
-    for s in skips {
-        eprintln!("{path}:{}: warning: {} left unchanged: {}", s.line, s.what, s.reason);
+    for w in warnings {
+        let action = match w.kind {
+            WarningKind::Skipped => "left unchanged",
+            WarningKind::Pinned => "pinned to true",
+        };
+        eprintln!("{path}:{}: warning: {} {action}: {}", w.line, w.what, w.reason);
     }
 }
 
@@ -673,10 +770,10 @@ fn run() -> Result<(), String> {
         }
     }
 
-    let (out, reps, skips) = transform(&src);
+    let (out, reps, warnings) = transform(&src);
 
     if !args.quiet {
-        print_report(&reps, &skips, &args.input);
+        print_report(&reps, &warnings, &args.input);
     }
 
     if args.in_place {
@@ -887,7 +984,14 @@ mod tests {
 
     /// The (line, call, reason) of everything reported as left unchanged.
     fn skipped(src: &str) -> Vec<(usize, String, String)> {
-        transform(src).2.into_iter().map(|s| (s.line, s.what, s.reason)).collect()
+        let warnings = transform(src).2.into_iter().filter(|w| w.kind == WarningKind::Skipped);
+        warnings.map(|w| (w.line, w.what, w.reason)).collect()
+    }
+
+    /// The (line, reason) of every warning about a pinned call.
+    fn pinned(src: &str) -> Vec<(usize, String)> {
+        let warnings = transform(src).2.into_iter().filter(|w| w.kind == WarningKind::Pinned);
+        warnings.map(|w| (w.line, w.reason)).collect()
     }
 
     /// Assert that `src` is left unchanged, with one warning per given reason.
@@ -1058,5 +1162,63 @@ mod tests {
             t("auto m = fdp.ConsumeIntegralInRange<std::map<int,int>::size_type>(0, 9);"),
             "auto m = static_cast<std::map<int,int>::size_type>(9);"
         );
+    }
+
+    #[test]
+    fn pinned_bool_that_selects_a_jump_is_reported() {
+        for (src, jump) in [
+            ("if (x.ConsumeBool()) continue;", "continue"),
+            ("if (cond && x.ConsumeBool()) return;", "return"),
+            ("if (a == nullptr || n == 0 || x->p.ConsumeBool()) {\n    return -1;\n}", "return"),
+            ("if (a && (b || x.ConsumeBool())) { { break; } }", "break"),
+            ("if (x.ConsumeBool()) [[unlikely]] { // why\n return; }", "return"),
+            ("if (int n = f(); x.ConsumeBool()) return n;", "return"),
+            ("if (x.ConsumeBool()) return; else work();", "return"),
+            ("if (!!x.ConsumeBool()) throw 1;", "throw"),
+            ("if (!x.ConsumeBool()) { work(); } else { return; }", "return"),
+            ("if (!x.ConsumeBool()) work(); else continue;", "continue"),
+        ] {
+            let got = pinned(src);
+            assert_eq!(got.len(), 1, "{src}: {got:?}");
+            assert!(got[0].1.contains(&format!("`{jump}`")), "{src}: {got:?}");
+            // Only a warning: the call is still pinned.
+            assert!(!t(src).contains("ConsumeBool"), "{src}");
+        }
+        let src = "a;\nif (b &&\n    x.ConsumeBool()) return x.ConsumeBool();";
+        assert_eq!(pinned(src), [(3, "selects the `return`, which skips work".to_string())]);
+    }
+
+    #[test]
+    fn pinned_bool_that_skips_the_body_is_reported() {
+        for src in ["if (!x.ConsumeBool()) work();", "if (!(a && x.ConsumeBool())) { work(); }"] {
+            let got = pinned(src);
+            assert_eq!(got.len(), 1, "{src}: {got:?}");
+            assert!(got[0].1.contains("body of this `if` is skipped"), "{src}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn pinned_bool_that_does_not_skip_work_is_not_reported() {
+        for src in [
+            "if (x.ConsumeBool()) { work(); return; }",
+            "if (x.ConsumeBool()) work(); else return;",
+            "if (!x.ConsumeBool()) return;",
+            "if (!x.ConsumeBool()) { a(); } else { b(); }",
+            // The call does not decide the branch by itself.
+            "if (f(x.ConsumeBool())) return;",
+            "if (a ? b : c && x.ConsumeBool()) return;",
+            "if (a) { x.ConsumeBool(); } return;",
+            "if (x.ConsumeBool()",
+            "if (x.ConsumeBool())",
+            "if (x.ConsumeBool()) {",
+            "if",
+        ] {
+            assert_eq!(pinned(src), [], "{src}");
+        }
+        // Nothing is pinned here.
+        for src in ["if (get().ConsumeBool()) return;", "#define F(x) if (x.ConsumeBool()) return;"] {
+            assert_eq!(pinned(src), [], "{src}");
+            assert_eq!(skipped(src).len(), 1, "{src}");
+        }
     }
 }

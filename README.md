@@ -81,6 +81,20 @@ other receivers (`get().ConsumeBool()`, `(*fdp).ConsumeBool()`), an unexpected
 number of arguments, calls in macro definitions, and calls nested in an argument
 that the rewrite keeps. The exit code is still 0.
 
+### Pinned calls that may not be the worst case
+
+`ConsumeBool()` always becomes `true`, but that is not always the expensive
+choice. These calls are still pinned, and reported as
+`file:line: warning: ConsumeBool pinned to true: ...`:
+
+- The call decides an `if` whose body starts with `continue`, `return`, `break`,
+  `goto` or `throw`, as in `if (x.ConsumeBool()) continue;` and
+  `if (cond && x.ConsumeBool()) return;`.
+- The call is negated, so that the body of the `if` is skipped, as in
+  `if (!x.ConsumeBool()) { work(); }`.
+
+### Other helpers
+
 Other `Consume*` helpers (`ConsumeBytes`, `ConsumeRandomLengthString`,
 `ConsumeDeserializable`, `ConsumeScript`, ...) are **left untouched**: they turn
 raw bytes into structured data and have no obvious scalar worst case. They are
