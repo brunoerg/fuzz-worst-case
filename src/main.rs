@@ -8,7 +8,7 @@
 //! for the fuzzer to discover the bad input on its own.
 //!
 //! Transformations (string/comment-safe, receiver-name agnostic):
-//!   LIMITED_WHILE(cond, N)                  -> LIMITED_WHILE(true, N)
+//!   LIMITED_WHILE(x.remaining_bytes() > 0, N) -> LIMITED_WHILE(true, N)
 //!   x.ConsumeBool()                         -> true
 //!   x.ConsumeIntegral<T>()                  -> std::numeric_limits<T>::max()
 //!   x.ConsumeIntegralInRange<T>(a, b)       -> static_cast<T>(b)
@@ -17,10 +17,14 @@
 //!   x.ConsumeProbability<T>()               -> static_cast<T>(1)
 //!   x.ConsumeEnum<T>()                      -> T::kMaxValue
 //!
+//! The rest of a LIMITED_WHILE condition is kept: those guards depend on the
+//! state of the harness, and no input can bypass them.
+//!
 //! Other Consume* helpers (ConsumeBytes, ConsumeRandomLengthString, ...) are
 //! left untouched: they turn raw bytes into data and have no obvious scalar
 //! worst case.
 
+use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
 use std::ops::Range;
 use std::process::ExitCode;
@@ -162,10 +166,11 @@ fn skip_block_comment(s: &[u8], start: usize) -> usize {
     s.len()
 }
 
-/// Multi-character operators that must stay whole: the accessors, and those
-/// containing a `<` or `>` that is not a template bracket. `>>` is left as two
-/// tokens because it can close two template argument lists.
-const OPERATORS: [&str; 7] = ["<=>", "...", "->", "::", "<<", "<=", ">="];
+/// Multi-character operators that must stay whole: the accessors, those
+/// containing a `<` or `>` that is not a template bracket, and those looked for
+/// in conditions. `>>` is left as two tokens because it can close two template
+/// argument lists.
+const OPERATORS: [&str; 10] = ["<=>", "...", "->", "::", "<<", "<=", ">=", "&&", "||", "!="];
 
 /// A C++ token. Comments and whitespace are not tokens.
 struct Token {
@@ -438,12 +443,73 @@ impl<'a> Source<'a> {
         Ok(Rewrite { first, last, new, kept })
     }
 
-    /// Replace the first argument (the loop condition) of a LIMITED_WHILE.
-    fn rewrite_limited_while(&self, name: usize) -> Result<Rewrite, String> {
-        let (args, last) = self.parse_args(name + 1, 2)?;
-        let kept = args[1].clone();
-        let new = format!("LIMITED_WHILE(true, {})", self.span(&kept));
-        Ok(Rewrite { first: name, last, new, kept })
+    /// Find the condition of the LIMITED_WHILE at token `name`.
+    fn limited_while_condition(&self, name: usize) -> Result<Range<usize>, String> {
+        let (args, _) = self.parse_args(name + 1, 2)?;
+        Ok(args[0].clone())
+    }
+
+    /// Split a condition into the terms joined by `&&` and `||`, looking inside
+    /// parentheses and negations. The flag tells whether the term being true
+    /// helps the condition to be true (false below an odd number of `!`).
+    fn condition_terms(&self, cond: Range<usize>, positive: bool) -> Vec<(Range<usize>, bool)> {
+        let mut parts = Vec::new();
+        let mut start = cond.start;
+        let mut i = cond.start;
+        while i < cond.end {
+            match self.text(i) {
+                "(" | "[" | "{" => i = self.match_delim(i).unwrap_or(i),
+                "&&" | "||" | "and" | "or" => {
+                    parts.push(start..i);
+                    start = i + 1;
+                }
+                "?" => return vec![(cond, positive)], // `a ? b : c && d`
+                _ => {}
+            }
+            i += 1;
+        }
+        parts.push(start..cond.end);
+        if parts.len() > 1 {
+            return parts.into_iter().flat_map(|p| self.condition_terms(p, positive)).collect();
+        }
+        match self.text(cond.start) {
+            _ if cond.is_empty() => Vec::new(),
+            "!" | "not" => self.condition_terms(cond.start + 1..cond.end, !positive),
+            "(" if self.match_delim(cond.start) == Some(cond.end - 1) => {
+                self.condition_terms(cond.start + 1..cond.end - 1, positive)
+            }
+            _ => vec![(cond, positive)],
+        }
+    }
+
+    /// If `term` starts with the call `receiver.name()`, return the token of
+    /// `name` and the tokens that follow the call.
+    fn leading_call(&self, term: &Range<usize>, name: &str) -> Option<(usize, Range<usize>)> {
+        let i = term.clone().find(|&i| self.text(i) == name)?;
+        let is_call = self.text(i + 1) == "(" && self.text(i + 2) == ")" && i + 3 <= term.end;
+        (is_call && self.receiver_start(i) == Ok(term.start)).then_some((i, i + 3..term.end))
+    }
+
+    /// Find the checks in a LIMITED_WHILE condition that only ask for more
+    /// input, and replace them by `true`. They are keyed by the token of
+    /// `remaining_bytes`.
+    ///
+    /// Every pinned value assumes that the input has not run out, because an
+    /// exhausted provider returns the minimum instead. These checks state the
+    /// same assumption, so an input long enough for the pinned values also
+    /// passes them, and the loop ends at its limit or at another guard.
+    fn input_left_checks(&self, cond: &Range<usize>) -> HashMap<usize, Rewrite> {
+        let mut checks = HashMap::new();
+        for (term, positive) in self.condition_terms(cond.clone(), true) {
+            if let Some((name, rest)) = self.leading_call(&term, "remaining_bytes") {
+                let rest: Vec<_> = rest.map(|i| self.text(i)).collect();
+                if positive && matches!(rest[..], [] | [">" | "!=", "0"]) {
+                    let (first, last) = (term.start, term.end - 1);
+                    checks.insert(name, Rewrite { first, last, new: "true".to_string(), kept: last..last });
+                }
+            }
+        }
+        checks
     }
 }
 
@@ -463,15 +529,33 @@ fn transform(src: &str) -> (String, Vec<Replacement>, Vec<Skipped>) {
 
     let mut copied = 0usize; // src[..copied] is already in `out`
     let mut i = 0usize;
+    let mut loop_cond = 0..0; // condition of the last LIMITED_WHILE
+    let mut input_checks: HashMap<usize, Rewrite> = HashMap::new();
     while i < source.toks.len() {
-        if !source.is_candidate(i) {
+        let in_loop_cond = loop_cond.contains(&i);
+        if !source.is_candidate(i) && !(in_loop_cond && source.text(i) == "remaining_bytes") {
             i += 1;
             continue;
         }
         let result = if source.toks[i].in_directive {
             Err("macro definitions and other preprocessor directives are not rewritten".to_string())
         } else if source.text(i) == "LIMITED_WHILE" {
-            source.rewrite_limited_while(i)
+            match source.limited_while_condition(i) {
+                Ok(cond) => {
+                    // The calls in both arguments are handled one by one.
+                    input_checks.extend(source.input_left_checks(&cond));
+                    loop_cond = cond;
+                    i += 1;
+                    continue;
+                }
+                Err(reason) => Err(reason),
+            }
+        } else if source.text(i) == "remaining_bytes" {
+            input_checks
+                .remove(&i)
+                .ok_or("only a plain check for remaining input is replaced in a loop condition".to_string())
+        } else if in_loop_cond && source.text(i) != "ConsumeBool" {
+            Err("the largest value may end the loop whose condition it is in".to_string())
         } else {
             source.rewrite_consume(i)
         };
@@ -676,6 +760,67 @@ mod tests {
         );
     }
 
+    /// Assert how a LIMITED_WHILE condition is rewritten, without warnings.
+    fn assert_condition(cond: &str, want: &str) {
+        let src = format!("LIMITED_WHILE({cond}, 10) {{}}");
+        assert_eq!(t(&src), format!("LIMITED_WHILE({want}, 10) {{}}"));
+        assert_eq!(skipped(&src), [], "{cond}");
+    }
+
+    #[test]
+    fn limited_while_keeps_other_guards() {
+        for (cond, want) in [
+            // Conditions used in Bitcoin Core.
+            ("good_data && fdp.ConsumeBool()", "good_data && true"),
+            ("good_data && fdp.remaining_bytes() > 0", "good_data && true"),
+            ("outpoints.size() < 400 && fdp.ConsumeBool()", "outpoints.size() < 400 && true"),
+            ("tx.vout.empty() || fdp.ConsumeBool()", "tx.vout.empty() || true"),
+            ("buffer.size() > 0", "buffer.size() > 0"),
+            ("!available_coins.empty()", "!available_coins.empty()"),
+            // Other shapes.
+            ("fdp.ConsumeBool() && n < 400", "true && n < 400"),
+            ("n < 400 && fdp.remaining_bytes() > 0", "n < 400 && true"),
+            ("(a || (fdp.remaining_bytes() > 0)) && b", "(a || (true)) && b"),
+            ("ok and a->b.ConsumeBool()", "ok and true"),
+        ] {
+            assert_condition(cond, want);
+        }
+    }
+
+    #[test]
+    fn limited_while_input_left_checks() {
+        for check in ["", " > 0", " != 0"] {
+            assert_condition(&format!("fdp.remaining_bytes(){check}"), "true");
+            assert_condition(&format!("f->m_fdp.remaining_bytes(){check}"), "true");
+        }
+        // Checks that are not known to hold for every long enough input.
+        for cond in [
+            "!fdp.remaining_bytes()",
+            "!(a && fdp.remaining_bytes() > 0)",
+            "fdp.remaining_bytes() == 0",
+            "fdp.remaining_bytes() < 10",
+            "fdp.remaining_bytes() > limit",
+            "f(fdp.remaining_bytes())",
+            "a ? b : c && fdp.remaining_bytes() > 0",
+            "get().remaining_bytes() > 0",
+        ] {
+            assert_skipped(&format!("LIMITED_WHILE({cond}, 10) {{}}"), &["plain check"]);
+        }
+        // Outside of a LIMITED_WHILE nothing bounds the loop.
+        assert_skipped("while (fdp.remaining_bytes() > 0) {}", &[]);
+    }
+
+    #[test]
+    fn limited_while_arguments_with_other_calls() {
+        // The maximum is not known to satisfy the condition.
+        assert_skipped("LIMITED_WHILE(fdp.ConsumeIntegral<uint8_t>() < 9, 10) {}", &["may end the loop"]);
+        // The limit is rewritten like any other expression.
+        assert_eq!(
+            t("LIMITED_WHILE(ok, fdp.ConsumeIntegralInRange<int>(1, 50)) { x = fdp.ConsumeIntegral<int>(); }"),
+            "LIMITED_WHILE(ok, static_cast<int>(50)) { x = std::numeric_limits<int>::max(); }"
+        );
+    }
+
     #[test]
     fn pointer_accessor() {
         assert_eq!(t("x = p->ConsumeBool();"), "x = true;");
@@ -711,7 +856,7 @@ mod tests {
         );
         assert_eq!(
             t("LIMITED_WHILE(outpoints.size() < 200'000 && fdp.ConsumeBool(), 1000) {"),
-            "LIMITED_WHILE(true, 1000) {"
+            "LIMITED_WHILE(outpoints.size() < 200'000 && true, 1000) {"
         );
     }
 
@@ -814,7 +959,6 @@ mod tests {
         assert_eq!(t(src), "x = static_cast<int>(fdp.ConsumeIntegral<int>());");
         // Only the upper bound survives, so only it is reported.
         assert_eq!(skipped(src).len(), 1);
-        assert_eq!(skipped("LIMITED_WHILE(fdp.ConsumeBool(), fdp.ConsumeIntegral<int>()) {}").len(), 1);
     }
 
     #[test]
@@ -847,7 +991,7 @@ mod tests {
         assert_skipped("  # define X(p) \\\r\n  f(p.ConsumeBool(), \\\r\n  1)\r\n", &["macro definition"]);
         // The directive ends with its line.
         assert_eq!(
-            t(&format!("{s}LIMITED_WHILE(x, 10) {{}}")),
+            t(&format!("{s}LIMITED_WHILE(x.ConsumeBool(), 10) {{}}")),
             format!("{s}LIMITED_WHILE(true, 10) {{}}")
         );
     }
@@ -870,8 +1014,8 @@ mod tests {
             t("x = fdp.ConsumeIntegralInRange<int>(F<a, b>(), G<c, (d > e)>::v - 1);"),
             "x = static_cast<int>(G<c, (d > e)>::v - 1);"
         );
-        assert_eq!(t("LIMITED_WHILE(a < b && c.size() > 0, 10) {}"), "LIMITED_WHILE(true, 10) {}");
-        assert_eq!(t("LIMITED_WHILE(a < b, 1 << 4) {}"), "LIMITED_WHILE(true, 1 << 4) {}");
+        assert_skipped("LIMITED_WHILE(a < b && c.size() > 0, 10) {}", &[]);
+        assert_skipped("LIMITED_WHILE(a < b, 1 << 4) {}", &[]);
     }
 
     #[test]
@@ -885,7 +1029,10 @@ mod tests {
             t("x = fdp.ConsumeIntegralInRange<int>(0, // low, \")\"\n  9 // it's high, )\n);"),
             "x = static_cast<int>(9);"
         );
-        assert_eq!(t("LIMITED_WHILE(x /* a, b */, 10) {}"), "LIMITED_WHILE(true, 10) {}");
+        assert_eq!(
+            t("LIMITED_WHILE(x.ConsumeBool() /* a, b */, 10) {}"),
+            "LIMITED_WHILE(true /* a, b */, 10) {}"
+        );
     }
 
     #[test]

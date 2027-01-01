@@ -37,7 +37,7 @@ Options:
 
 | Original | Worst case | Why |
 |---|---|---|
-| `LIMITED_WHILE(cond, N)` | `LIMITED_WHILE(true, N)` | force the loop to run all `N` iterations |
+| `LIMITED_WHILE(x.remaining_bytes() > 0, N)` | `LIMITED_WHILE(true, N)` | do not stop early for lack of input |
 | `x.ConsumeBool()` | `true` | take the "do more work" branch |
 | `x.ConsumeIntegral<T>()` | `std::numeric_limits<T>::max()` | largest magnitude |
 | `x.ConsumeIntegralInRange<T>(a, b)` | `static_cast<T>(b)` | high end of the range |
@@ -45,6 +45,31 @@ Options:
 | `x.ConsumeFloatingPointInRange<T>(a, b)` | `static_cast<T>(b)` | high end of the range |
 | `x.ConsumeProbability<T>()` | `static_cast<T>(1)` | maximum probability |
 | `x.ConsumeEnum<T>()` | `T::kMaxValue` | last enum value |
+
+### Loop conditions
+
+The rewritten harness should do what the original does for some input, not
+reach an upper bound that no input can. So in `LIMITED_WHILE(cond, N)` only the
+parts of `cond` that the input decides are replaced, and the guards stay:
+
+| Original | Rewritten |
+|---|---|
+| `LIMITED_WHILE(x.ConsumeBool(), N)` | `LIMITED_WHILE(true, N)` |
+| `LIMITED_WHILE(good_data && x.ConsumeBool(), N)` | `LIMITED_WHILE(good_data && true, N)` |
+| `LIMITED_WHILE(v.size() < 400 && x.remaining_bytes() > 0, N)` | `LIMITED_WHILE(v.size() < 400 && true, N)` |
+
+`x.remaining_bytes()`, alone or compared with `> 0` or `!= 0`, becomes `true`
+because every pinned value already assumes that the input has not run out: an
+exhausted provider returns the minimum, not the maximum. The result is reachable
+by an input that is long enough to still have data at every iteration. A fuzzer
+with a smaller `-max_len` cannot produce that input. When running the rewritten
+harness, give it enough data for the calls that are not pinned.
+
+Other uses of `remaining_bytes()` in the condition, and `Consume*` calls other
+than `ConsumeBool()`, are left unchanged with a warning. `remaining_bytes()`
+outside of a `LIMITED_WHILE` condition is never changed.
+
+### Receivers and skipped calls
 
 The receiver (`fuzzed_data_provider`, `fdp`, `file->m_provider`, `ns::fdp`, ...)
 is detected generically: any chain of names joined by `.`, `->` or `::` is
