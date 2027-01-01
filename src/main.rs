@@ -23,6 +23,10 @@
 //! Other Consume* helpers (ConsumeBytes, ConsumeRandomLengthString, ...) are
 //! left untouched: they turn raw bytes into data and have no obvious scalar
 //! worst case.
+//!
+//! With --record, the same calls are renamed instead (`x.PinBool()`). Compiled
+//! with recorder/recorder.h, that copy writes the input which makes the original
+//! harness take the path of the rewritten one.
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
@@ -57,6 +61,7 @@ struct Args {
     input: String,
     output: Option<String>,
     in_place: bool,
+    record: bool,
     quiet: bool,
 }
 
@@ -71,6 +76,8 @@ OPTIONS:\n\
     -o, --output <FILE>   Write the rewritten harness to FILE (not the input)\n\
     -i, --in-place        Overwrite the harness in place (creates <FILE>.bak,\n\
                           which must not exist yet)\n\
+    -r, --record          Write a copy that records its input instead, to be\n\
+                          compiled with recorder/recorder.h (see README.md)\n\
     -q, --quiet           Do not print the change report and warnings to stderr\n\
     -h, --help            Show this help\n\
 \n\
@@ -84,6 +91,7 @@ fn parse_args() -> Result<Args, String> {
     let mut input: Option<String> = None;
     let mut output: Option<String> = None;
     let mut in_place = false;
+    let mut record = false;
     let mut quiet = false;
 
     let mut it = std::env::args().skip(1);
@@ -94,6 +102,7 @@ fn parse_args() -> Result<Args, String> {
                 std::process::exit(0);
             }
             "-i" | "--in-place" => in_place = true,
+            "-r" | "--record" => record = true,
             "-q" | "--quiet" => quiet = true,
             "-o" | "--output" => {
                 output = Some(it.next().ok_or("--output requires a file argument")?);
@@ -114,7 +123,7 @@ fn parse_args() -> Result<Args, String> {
     if in_place && output.is_some() {
         return Err("--in-place and --output are mutually exclusive".to_string());
     }
-    Ok(Args { input, output, in_place, quiet })
+    Ok(Args { input, output, in_place, record, quiet })
 }
 
 fn is_ident_start(c: u8) -> bool {
@@ -292,6 +301,8 @@ struct Rewrite {
     new: String,
     /// The argument that is carried over into `new`.
     kept: Range<usize>,
+    /// The argument that is not.
+    dropped: Range<usize>,
 }
 
 struct Source<'a> {
@@ -451,14 +462,14 @@ impl<'a> Source<'a> {
         let in_range = self.text(name).ends_with("InRange");
         let (args, last) = self.parse_args(open, if in_range { 2 } else { 0 })?;
         let explicit = template.ok_or("no explicit template argument");
-        let mut kept = last..last;
+        let (mut kept, mut dropped) = (last..last, last..last);
         let new = match self.text(name) {
             "ConsumeBool" => "true".to_string(),
             "ConsumeIntegral" | "ConsumeFloatingPoint" => format!("std::numeric_limits<{}>::max()", explicit?),
             "ConsumeProbability" => format!("static_cast<{}>(1)", explicit?),
             "ConsumeEnum" => format!("{}::kMaxValue", explicit?),
             _ => {
-                kept = args[1].clone();
+                (dropped, kept) = (args[0].clone(), args[1].clone());
                 let hi = self.span(&kept);
                 match template {
                     Some(t) => format!("static_cast<{t}>({hi})"),
@@ -466,7 +477,20 @@ impl<'a> Source<'a> {
                 }
             }
         };
-        Ok(Rewrite { first, last, new, kept })
+        Ok(Rewrite { first, last, new, kept, dropped })
+    }
+
+    /// The call that stands for the rewrite `rw` of the call at token `name` in
+    /// a recording harness: the same one, under the name that recorder.h uses.
+    fn recording_call(&self, rw: &Rewrite, name: usize) -> String {
+        let receiver = &self.src[self.toks[rw.first].start..self.toks[name].start];
+        match self.text(name).strip_prefix("Consume") {
+            Some(kind) => {
+                let arguments = &self.src[self.toks[name].end..self.toks[rw.last].end];
+                format!("{receiver}Pin{kind}{arguments}")
+            }
+            None => format!("{receiver}PinInputLeft()"), // remaining_bytes() > 0
+        }
     }
 
     /// Find the condition of the LIMITED_WHILE at token `name`.
@@ -531,7 +555,8 @@ impl<'a> Source<'a> {
                 let rest: Vec<_> = rest.map(|i| self.text(i)).collect();
                 if positive && matches!(rest[..], [] | [">" | "!=", "0"]) {
                     let (first, last) = (term.start, term.end - 1);
-                    checks.insert(name, Rewrite { first, last, new: "true".to_string(), kept: last..last });
+                    let new = "true".to_string();
+                    checks.insert(name, Rewrite { first, last, new, kept: last..last, dropped: last..last });
                 }
             }
         }
@@ -638,7 +663,9 @@ impl<'a> Source<'a> {
 /// Rewrite `src`, returning the new source, the replacements made, and the
 /// warnings: calls that look transformable but were left unchanged, and pinned
 /// calls that may not give the worst case.
-fn transform(src: &str) -> (String, Vec<Replacement>, Vec<Warning>) {
+///
+/// With `record`, the same calls are replaced by ones that recorder.h provides.
+fn transform(src: &str, record: bool) -> (String, Vec<Replacement>, Vec<Warning>) {
     let (toks, unterminated) = tokenize(src);
     let source = Source { src, toks };
     let mut out = String::with_capacity(src.len() + 64);
@@ -698,7 +725,10 @@ fn transform(src: &str) -> (String, Vec<Replacement>, Vec<Warning>) {
             Ok(rw)
         });
         match result {
-            Ok(rw) => {
+            Ok(mut rw) => {
+                if record {
+                    rw.new = source.recording_call(&rw, i);
+                }
                 let (start, end) = (source.toks[rw.first].start, source.toks[rw.last].end);
                 out.push_str(&src[copied..start]);
                 if start > 0 && is_ident_char(src.as_bytes()[start - 1]) {
@@ -716,6 +746,11 @@ fn transform(src: &str) -> (String, Vec<Replacement>, Vec<Warning>) {
                 }
                 for k in rw.kept.filter(|&k| source.is_candidate(k)) {
                     warnings.push(warning(WarningKind::Skipped, k, "nested in an argument of a rewritten call"));
+                }
+                if record && rw.dropped.clone().any(|k| source.text(k).starts_with("Consume")) {
+                    let reason = "the rewritten harness does not make the call in the lower bound, \
+                                  so the input for it may be wrong";
+                    warnings.push(warning(WarningKind::Pinned, i, reason));
                 }
                 i = rw.last + 1;
             }
@@ -752,7 +787,8 @@ fn print_report(reps: &[Replacement], warnings: &[Warning], path: &str) {
     for w in warnings {
         let action = match w.kind {
             WarningKind::Skipped => "left unchanged",
-            WarningKind::Pinned => "pinned to true",
+            WarningKind::Pinned if w.what == "ConsumeBool" => "pinned to true",
+            WarningKind::Pinned => "pinned",
         };
         eprintln!("{path}:{}: warning: {} {action}: {}", w.line, w.what, w.reason);
     }
@@ -806,7 +842,7 @@ fn run() -> Result<(), String> {
         }
     }
 
-    let (out, reps, warnings) = transform(&src);
+    let (out, reps, warnings) = transform(&src, args.record);
 
     if !args.quiet {
         print_report(&reps, &warnings, &args.input);
@@ -845,7 +881,7 @@ mod tests {
     use super::*;
 
     fn t(src: &str) -> String {
-        transform(src).0
+        transform(src, false).0
     }
 
     #[test]
@@ -1011,13 +1047,13 @@ mod tests {
 
     /// The (line, call, reason) of everything reported as left unchanged.
     fn skipped(src: &str) -> Vec<(usize, String, String)> {
-        let warnings = transform(src).2.into_iter().filter(|w| w.kind == WarningKind::Skipped);
+        let warnings = transform(src, false).2.into_iter().filter(|w| w.kind == WarningKind::Skipped);
         warnings.map(|w| (w.line, w.what, w.reason)).collect()
     }
 
     /// The (line, reason) of every warning about a pinned call.
     fn pinned(src: &str) -> Vec<(usize, String)> {
-        let warnings = transform(src).2.into_iter().filter(|w| w.kind == WarningKind::Pinned);
+        let warnings = transform(src, false).2.into_iter().filter(|w| w.kind == WarningKind::Pinned);
         warnings.map(|w| (w.line, w.reason)).collect()
     }
 
@@ -1284,5 +1320,54 @@ mod tests {
         ] {
             assert_eq!(pinned(src), [], "{src}");
         }
+    }
+
+    /// Assert what a recording harness does instead of `src`.
+    fn assert_recorded(src: &str, want: &str) {
+        let (out, reps, _) = transform(src, true);
+        assert_eq!(out, want);
+        // Exactly the calls that are pinned otherwise.
+        let lines = |reps: &[Replacement]| reps.iter().map(|r| (r.line, r.old.clone())).collect::<Vec<_>>();
+        assert_eq!(lines(&reps), lines(&transform(src, false).1));
+    }
+
+    #[test]
+    fn record_renames_the_pinned_calls() {
+        assert_recorded("x = a->b.ConsumeBool();", "x = a->b.PinBool();");
+        assert_recorded("x = p.ConsumeIntegral<int>();", "x = p.PinIntegral<int>();");
+        assert_recorded("x = p.ConsumeIntegralInRange<F<a, b>>(0, f(1));", "x = p.PinIntegralInRange<F<a, b>>(0, f(1));");
+        assert_recorded("x = p.ConsumeIntegralInRange(a, b);", "x = p.PinIntegralInRange(a, b);");
+        assert_recorded("x = p.ConsumeFloatingPoint<float>();", "x = p.PinFloatingPoint<float>();");
+        assert_recorded("x = p.ConsumeEnum<E>();", "x = p.PinEnum<E>();");
+        assert_recorded("x = p // why\n  .ConsumeProbability<double>();", "x = p // why\n  .PinProbability<double>();");
+        assert_recorded(
+            "LIMITED_WHILE(ok && p.remaining_bytes() > 0, 9) { p.ConsumeBool(); }",
+            "LIMITED_WHILE(ok && p.PinInputLeft(), 9) { p.PinBool(); }",
+        );
+    }
+
+    #[test]
+    fn record_keeps_the_calls_that_are_not_pinned() {
+        for src in [
+            "x = p.ConsumeBytes<uint8_t>(9) + p.PickValueInArray(a);",
+            "while (p.remaining_bytes() > 0) {}",
+            "x = get().ConsumeBool();",
+            "// p.ConsumeBool()",
+        ] {
+            assert_recorded(src, src);
+        }
+        assert_recorded(
+            "x = p.ConsumeIntegralInRange<int>(0, p.ConsumeIntegral<int>());",
+            "x = p.PinIntegralInRange<int>(0, p.ConsumeIntegral<int>());",
+        );
+    }
+
+    #[test]
+    fn record_reports_a_call_in_the_lower_bound() {
+        let src = "x = p.ConsumeIntegralInRange<int>(p.ConsumeIntegral<int8_t>(), 200);";
+        let warnings = transform(src, true).2;
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].reason.contains("lower bound"));
+        assert!(transform(src, false).2.is_empty());
     }
 }
