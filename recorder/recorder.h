@@ -1,0 +1,580 @@
+// A FuzzedDataProvider that records what a harness consumes, so that an input
+// reproducing the recorded run can be written. See "Generating the input" in
+// README.md.
+//
+// Compile every source file that uses FuzzedDataProvider with
+// `-include recorder/recorder.h`. This header includes the real one under
+// another name, and the include guard of the real one then turns the later
+// #include of the harness into a no-op.
+//
+// Needs C++17.
+
+#ifndef FUZZ_WORST_CASE_RECORDER_H
+#define FUZZ_WORST_CASE_RECORDER_H
+
+#ifdef LLVM_FUZZER_FUZZED_DATA_PROVIDER_H_
+#error "recorder.h must be included before FuzzedDataProvider.h; use -include"
+#endif
+
+// The real class does all the decoding, so the two cannot disagree on it.
+#define FuzzedDataProvider FuzzedDataProviderReal
+#if __has_include(<test/fuzz/FuzzedDataProvider.h>)
+#include <test/fuzz/FuzzedDataProvider.h> // Bitcoin Core's copy
+#else
+#include <fuzzer/FuzzedDataProvider.h>
+#endif
+#undef FuzzedDataProvider
+
+#include <cstdio>
+#include <cstdlib>
+
+namespace fuzz_worst_case {
+
+enum class Mode {
+    /// Behave like the real provider.
+    OFF,
+    /// Return pinned values for Pin*() and read the seed for everything else.
+    RECORD,
+    /// Behave like the real provider, and check that every call returns what
+    /// was recorded.
+    REPLAY_ORIGINAL,
+    /// The same for the rewritten harness: Pin*() does not consume input.
+    REPLAY_REWRITTEN,
+};
+
+/// Exit codes of the recording program.
+constexpr int EXIT_NOTHING_WRITTEN{1};
+constexpr int EXIT_NOT_EXACT{2};
+
+/// The result of one call. `value` is a hash if the result is a byte string.
+struct Event {
+    const char* name;
+    uint64_t value;
+    size_t size;
+};
+
+struct State {
+    Mode mode{Mode::OFF};
+    size_t max_len{1 << 20};
+
+    // The input of the current run, and whether a provider was made for it.
+    const uint8_t* data{nullptr};
+    size_t size{0};
+    bool provider_seen{false};
+
+    // The recorded run.
+    std::vector<Event> events;
+    std::vector<uint8_t> front;       //!< consumed from the start, in order
+    std::vector<uint8_t> back;        //!< consumed from the end, in order
+    std::vector<uint8_t> back_seeded; //!< `back` without the pinned calls
+    size_t seed_front{0};             //!< bytes taken from either end of the seed
+    size_t seed_back{0};
+    bool input_left_last{false};      //!< nothing was consumed since PinInputLeft()
+    bool remaining_used{false};       //!< remaining_bytes() was called
+
+    // The current replay.
+    size_t next_event{0};
+    size_t remaining_differs{0};
+
+    bool inexact{false};
+    unsigned warnings{0};
+};
+
+inline State g_state;
+
+/// Report something that makes the generated input differ from the pinned run.
+inline void WarnInexact(const char* what)
+{
+    constexpr unsigned MAX_WARNINGS{5};
+    g_state.inexact = true;
+    if (++g_state.warnings > MAX_WARNINGS) return; // the call may be in a long loop
+    std::fprintf(stderr, "warning: call #%zu: %s\n", g_state.events.size() + 1, what);
+    if (g_state.warnings == MAX_WARNINGS) std::fprintf(stderr, "  Further warnings of this kind are not shown.\n");
+}
+
+[[noreturn]] inline void Fail(const char* what)
+{
+    std::fprintf(stderr, "error: call #%zu: %s; no input written\n", g_state.events.size() + 1, what);
+    std::fflush(nullptr);
+    std::_Exit(EXIT_NOTHING_WRITTEN);
+}
+
+/// The replay has left the recorded path, so going on is pointless and might
+/// not even terminate.
+[[noreturn]] inline void Diverged(const Event& got)
+{
+    const State& s{g_state};
+    std::fprintf(stderr, "warning: the input for the %s harness is not exact\n",
+                 s.mode == Mode::REPLAY_ORIGINAL ? "original" : "rewritten");
+    if (s.next_event >= s.events.size()) {
+        std::fprintf(stderr, "  call #%zu (%s) was not made while recording\n", s.next_event + 1, got.name);
+    } else {
+        const Event& want{s.events[s.next_event]};
+        std::fprintf(stderr, "  call #%zu: recorded %s = %#llx (%zu bytes), but got %s = %#llx (%zu bytes)\n",
+                     s.next_event + 1,
+                     want.name, static_cast<unsigned long long>(want.value), want.size,
+                     got.name, static_cast<unsigned long long>(got.value), got.size);
+    }
+    std::fprintf(stderr, "  There may be no exact input, for example if the harness consumes input after\n"
+                         "  a call that takes all of it, or after seeing that none remains.\n");
+    std::fflush(nullptr);
+    std::_Exit(EXIT_NOT_EXACT);
+}
+
+/// Record the result of a call, or compare it to the recorded one.
+inline void Log(const Event& event, bool compare_value = true)
+{
+    State& s{g_state};
+    if (s.mode == Mode::OFF) return;
+    if (s.mode == Mode::RECORD) {
+        // Loops that consume nothing would otherwise use up the memory.
+        if (s.events.size() >= (size_t{1} << 25)) Fail("too many calls, the harness may not terminate");
+        s.events.push_back(event);
+        return;
+    }
+    if (s.next_event >= s.events.size()) Diverged(event);
+    const Event& want{s.events[s.next_event]};
+    if (std::strcmp(want.name, event.name) != 0) Diverged(event);
+    if (compare_value && (want.value != event.value || want.size != event.size)) Diverged(event);
+    ++s.next_event;
+}
+
+template <typename T>
+uint64_t ToBits(T value)
+{
+    if constexpr (std::is_floating_point_v<T>) {
+        const double d{static_cast<double>(value)};
+        uint64_t bits;
+        static_assert(sizeof(bits) == sizeof(d));
+        std::memcpy(&bits, &d, sizeof(bits));
+        return bits;
+    } else {
+        return static_cast<uint64_t>(value);
+    }
+}
+
+inline Event BytesEvent(const char* name, const void* data, size_t size)
+{
+    uint64_t hash{0xcbf29ce484222325}; // FNV-1a
+    for (size_t i{0}; i < size; ++i) {
+        hash = (hash ^ static_cast<const uint8_t*>(data)[i]) * 0x100000001b3;
+    }
+    return {name, hash, size};
+}
+
+} // namespace fuzz_worst_case
+
+class FuzzedDataProvider
+{
+    using Real = FuzzedDataProviderReal;
+    using Mode = fuzz_worst_case::Mode;
+    template <typename F>
+    using Result = std::invoke_result_t<F, Real&>;
+
+public:
+    FuzzedDataProvider(const uint8_t* data, size_t size) : m_real{data, size}
+    {
+        auto& s{fuzz_worst_case::g_state};
+        m_is_main = s.mode != Mode::OFF && !s.provider_seen && data == s.data && size == s.size;
+        s.provider_seen |= m_is_main;
+    }
+
+    FuzzedDataProvider(const FuzzedDataProvider&) = delete;
+    FuzzedDataProvider& operator=(const FuzzedDataProvider&) = delete;
+
+    // Calls that consume from the start of the input.
+
+    template <typename T>
+    std::vector<T> ConsumeBytes(size_t num_bytes)
+    {
+        return Bytes("ConsumeBytes", num_bytes, [&](Real& r) { return r.ConsumeBytes<T>(num_bytes); });
+    }
+
+    template <typename T>
+    std::vector<T> ConsumeBytesWithTerminator(size_t num_bytes, T terminator = 0)
+    {
+        return Bytes("ConsumeBytesWithTerminator", num_bytes,
+                     [&](Real& r) { return r.ConsumeBytesWithTerminator<T>(num_bytes, terminator); });
+    }
+
+    template <typename T>
+    std::vector<T> ConsumeRemainingBytes()
+    {
+        return Bytes("ConsumeRemainingBytes", m_real.remaining_bytes(),
+                     [](Real& r) { return r.ConsumeRemainingBytes<T>(); });
+    }
+
+    std::string ConsumeBytesAsString(size_t num_bytes)
+    {
+        return Bytes("ConsumeBytesAsString", num_bytes, [&](Real& r) { return r.ConsumeBytesAsString(num_bytes); });
+    }
+
+    std::string ConsumeRemainingBytesAsString()
+    {
+        return Bytes("ConsumeRemainingBytesAsString", m_real.remaining_bytes(),
+                     [](Real& r) { return r.ConsumeRemainingBytesAsString(); });
+    }
+
+    size_t ConsumeData(void* destination, size_t num_bytes)
+    {
+        size_t written;
+        if (Recording()) {
+            const std::vector<uint8_t> chunk{TakeFront(num_bytes)};
+            written = Decode(chunk, [&](Real& r) { return r.ConsumeData(destination, num_bytes); });
+        } else {
+            written = m_real.ConsumeData(destination, num_bytes);
+        }
+        fuzz_worst_case::Log(fuzz_worst_case::BytesEvent("ConsumeData", destination, written));
+        return written;
+    }
+
+    // Without an argument, the limit is the input itself. What is left of it is
+    // not known while recording, but a terminated string does not depend on it.
+    std::string ConsumeRandomLengthString() { return ConsumeRandomLengthString(std::numeric_limits<size_t>::max()); }
+
+    std::string ConsumeRandomLengthString(size_t max_length)
+    {
+        // The real one reserves the smaller of max_length and the input left.
+        const auto consume{[&](Real& r) { return r.ConsumeRandomLengthString(max_length); }};
+        const std::string result{Recording() ? Decode(TakeString(max_length), consume) : consume(m_real)};
+        fuzz_worst_case::Log(fuzz_worst_case::BytesEvent("ConsumeRandomLengthString", result.data(), result.size()));
+        return result;
+    }
+
+    // Calls that consume from the end of the input.
+
+    template <typename T>
+    T ConsumeIntegral()
+    {
+        return Scalar("ConsumeIntegral", [](Real& r) { return r.ConsumeIntegral<T>(); });
+    }
+
+    template <typename T>
+    T ConsumeIntegralInRange(T min, T max)
+    {
+        CheckRange(min, max);
+        return Scalar("ConsumeIntegralInRange", [&](Real& r) { return r.ConsumeIntegralInRange<T>(min, max); });
+    }
+
+    template <typename T>
+    T ConsumeFloatingPoint()
+    {
+        return Scalar("ConsumeFloatingPoint", [](Real& r) { return r.ConsumeFloatingPoint<T>(); });
+    }
+
+    template <typename T>
+    T ConsumeFloatingPointInRange(T min, T max)
+    {
+        CheckRange(min, max);
+        return Scalar("ConsumeFloatingPointInRange",
+                      [&](Real& r) { return r.ConsumeFloatingPointInRange<T>(min, max); });
+    }
+
+    template <typename T>
+    T ConsumeProbability()
+    {
+        return Scalar("ConsumeProbability", [](Real& r) { return r.ConsumeProbability<T>(); });
+    }
+
+    bool ConsumeBool()
+    {
+        return Scalar("ConsumeBool", [](Real& r) { return r.ConsumeBool(); });
+    }
+
+    template <typename T>
+    T ConsumeEnum()
+    {
+        return Scalar("ConsumeEnum", [](Real& r) { return r.ConsumeEnum<T>(); });
+    }
+
+    template <typename T, size_t size>
+    T PickValueInArray(const T (&array)[size])
+    {
+        return array[PickIndex(size)];
+    }
+
+    template <typename T, size_t size>
+    T PickValueInArray(const std::array<T, size>& array)
+    {
+        return array[PickIndex(size)];
+    }
+
+    template <typename T>
+    T PickValueInArray(std::initializer_list<const T> list)
+    {
+        if (!list.size()) abort();
+        return *(list.begin() + PickIndex(list.size()));
+    }
+
+    size_t remaining_bytes()
+    {
+        auto& s{fuzz_worst_case::g_state};
+        const size_t remaining{m_real.remaining_bytes()};
+        // While recording, the bytes for later calls are not known yet. So the
+        // number may differ in the replay, which matters for certain only if
+        // one of them is zero.
+        bool compare{true};
+        if (m_is_main && s.mode == Mode::RECORD) {
+            s.remaining_used = true;
+        } else if (m_is_main && s.next_event < s.events.size()) {
+            const size_t recorded{static_cast<size_t>(s.events[s.next_event].value)};
+            compare = (recorded == 0) != (remaining == 0);
+            s.remaining_differs += recorded != remaining;
+        }
+        fuzz_worst_case::Log({"remaining_bytes", remaining, 0}, compare);
+        return remaining;
+    }
+
+    // What `fuzz-worst-case --record` puts in place of the calls that the
+    // rewritten harness pins.
+
+    bool PinBool()
+    {
+        return Pin("PinBool", true, {1}, [](Real& r) { return r.ConsumeBool(); });
+    }
+
+    template <typename T>
+    T PinIntegral()
+    {
+        return PinIntegralInRange<T>(std::numeric_limits<T>::min(), std::numeric_limits<T>::max());
+    }
+
+    template <typename T>
+    T PinIntegralInRange(T min, T max)
+    {
+        CheckRange(min, max);
+        return Pin("PinIntegralInRange", max, MaxBytes(static_cast<uint64_t>(max) - static_cast<uint64_t>(min)),
+                   [&](Real& r) { return r.ConsumeIntegralInRange<T>(min, max); });
+    }
+
+    template <typename T>
+    T PinEnum()
+    {
+        return Pin("PinEnum", T::kMaxValue, MaxBytes(static_cast<uint32_t>(T::kMaxValue)),
+                   [](Real& r) { return r.ConsumeEnum<T>(); });
+    }
+
+    template <typename T>
+    T PinProbability()
+    {
+        return PinFloat("PinProbability", T{1}, [](Real& r) { return r.ConsumeProbability<T>(); });
+    }
+
+    template <typename T>
+    T PinFloatingPoint()
+    {
+        return PinFloat("PinFloatingPoint", std::numeric_limits<T>::max(),
+                        [](Real& r) { return r.ConsumeFloatingPoint<T>(); });
+    }
+
+    template <typename T>
+    T PinFloatingPointInRange(T min, T max)
+    {
+        CheckRange(min, max);
+        return PinFloat("PinFloatingPointInRange", max,
+                        [&](Real& r) { return r.ConsumeFloatingPointInRange<T>(min, max); });
+    }
+
+    /// Stands for a `remaining_bytes() > 0` that the rewriter replaces by true.
+    bool PinInputLeft()
+    {
+        auto& s{fuzz_worst_case::g_state};
+        bool result{m_real.remaining_bytes() > 0};
+        if (Recording()) {
+            s.input_left_last = true;
+            result = true;
+        } else if (s.mode == Mode::REPLAY_REWRITTEN) {
+            result = true;
+        } else if (s.mode == Mode::RECORD) {
+            NotMain();
+        }
+        fuzz_worst_case::Log({"PinInputLeft", result, 0});
+        return result;
+    }
+
+private:
+    Real m_real;          //!< over the seed while recording
+    bool m_is_main{false}; //!< reads the whole input, rather than some other data
+
+    bool Recording() const { return m_is_main && fuzz_worst_case::g_state.mode == Mode::RECORD; }
+
+    static void NotMain()
+    {
+        fuzz_worst_case::WarnInexact("pinned, but on a FuzzedDataProvider that is not the first one over the whole "
+                                     "input; not recorded, it returns what its own data says");
+    }
+
+    template <typename T>
+    void CheckRange(T min, T max) const
+    {
+        if (min > max && fuzz_worst_case::g_state.mode == Mode::RECORD) {
+            fuzz_worst_case::Fail("the minimum is above the maximum, where the original harness aborts");
+        }
+    }
+
+    /// Run `consume` on the real provider over just `chunk`.
+    template <typename F>
+    static Result<F> Decode(const std::vector<uint8_t>& chunk, F consume)
+    {
+        static constexpr uint8_t EMPTY{0};
+        Real real{chunk.empty() ? &EMPTY : chunk.data(), chunk.size()};
+        return consume(real);
+    }
+
+    static void CheckSize()
+    {
+        const auto& s{fuzz_worst_case::g_state};
+        if (s.front.size() + s.back.size() > s.max_len) {
+            fuzz_worst_case::Fail("the input is over the size limit (-m), or the harness does not terminate");
+        }
+    }
+
+    uint8_t SeedFront()
+    {
+        uint8_t byte;
+        m_real.ConsumeData(&byte, 1);
+        ++fuzz_worst_case::g_state.seed_front;
+        return byte;
+    }
+
+    void AddFront(const std::vector<uint8_t>& chunk)
+    {
+        auto& s{fuzz_worst_case::g_state};
+        s.front.insert(s.front.end(), chunk.begin(), chunk.end());
+        if (!chunk.empty()) s.input_left_last = false;
+        CheckSize();
+    }
+
+    /// Take bytes from the start of the seed, continuing with zeros after its
+    /// end. A size over the limit means "all there is", so that adds no zeros.
+    std::vector<uint8_t> TakeFront(size_t num_bytes)
+    {
+        const auto& s{fuzz_worst_case::g_state};
+        const size_t from_seed{std::min(num_bytes, m_real.remaining_bytes())};
+        const bool fill{num_bytes <= s.max_len};
+        std::vector<uint8_t> chunk;
+        chunk.reserve(fill ? num_bytes : from_seed);
+        while (chunk.size() < from_seed) chunk.push_back(SeedFront());
+        if (fill) chunk.resize(num_bytes);
+        AddFront(chunk);
+        return chunk;
+    }
+
+    /// Take the encoding of a random length string from the seed. If the seed
+    /// ends first, so does the string: it is terminated explicitly, because
+    /// otherwise it would go on into the bytes of later calls.
+    std::vector<uint8_t> TakeString(size_t max_length)
+    {
+        std::vector<uint8_t> chunk;
+        for (size_t length{0}; length < max_length; ++length) {
+            if (m_real.remaining_bytes() == 0) {
+                chunk.insert(chunk.end(), {'\\', 0});
+                break;
+            }
+            chunk.push_back(SeedFront());
+            if (chunk.back() == '\\') {
+                // At the very end of the input, a single backslash is enough.
+                chunk.push_back(m_real.remaining_bytes() > 0 ? SeedFront() : uint8_t{'\\'});
+                if (chunk.back() != '\\') break;
+            }
+        }
+        AddFront(chunk);
+        return chunk;
+    }
+
+    template <typename F>
+    Result<F> Bytes(const char* name, size_t num_bytes, F consume)
+    {
+        Result<F> result = Recording() ? Decode(TakeFront(num_bytes), consume) : consume(m_real);
+        fuzz_worst_case::Log(fuzz_worst_case::BytesEvent(name, result.data(), result.size()));
+        return result;
+    }
+
+    /// Record `bytes`, given in the order of consumption, and decode them.
+    template <typename F>
+    static Result<F> AddBack(const std::vector<uint8_t>& bytes, bool pinned, F consume)
+    {
+        auto& s{fuzz_worst_case::g_state};
+        s.back.insert(s.back.end(), bytes.begin(), bytes.end());
+        if (!pinned) s.back_seeded.insert(s.back_seeded.end(), bytes.begin(), bytes.end());
+        if (!bytes.empty()) s.input_left_last = false;
+        CheckSize();
+        return Decode({bytes.rbegin(), bytes.rend()}, consume);
+    }
+
+    /// How many bytes `consume` takes from the end. Never depends on the data.
+    template <typename F>
+    static size_t Width(F consume)
+    {
+        const std::vector<uint8_t> probe(32);
+        return Decode(probe, [&](Real& r) {
+            (void)consume(r);
+            return probe.size() - r.remaining_bytes();
+        });
+    }
+
+    template <typename F>
+    Result<F> Scalar(const char* name, F consume)
+    {
+        Result<F> result;
+        if (Recording()) {
+            std::vector<uint8_t> bytes(Width(consume)); // zeros after the end of the seed
+            for (uint8_t& byte : bytes) {
+                if (m_real.remaining_bytes() == 0) break;
+                byte = m_real.ConsumeIntegral<uint8_t>();
+                ++fuzz_worst_case::g_state.seed_back;
+            }
+            result = AddBack(bytes, /*pinned=*/false, consume);
+        } else {
+            result = consume(m_real);
+        }
+        fuzz_worst_case::Log({name, fuzz_worst_case::ToBits(result), 0});
+        return result;
+    }
+
+    size_t PickIndex(size_t size)
+    {
+        return Scalar("PickValueInArray", [&](Real& r) { return r.ConsumeIntegralInRange<size_t>(0, size - 1); });
+    }
+
+    /// The bytes from which a range of this size decodes to its maximum: the
+    /// size itself, most significant byte first.
+    static std::vector<uint8_t> MaxBytes(uint64_t range)
+    {
+        std::vector<uint8_t> bytes;
+        for (; range > 0; range >>= 8) bytes.insert(bytes.begin(), static_cast<uint8_t>(range));
+        return bytes;
+    }
+
+    template <typename T, typename F>
+    T PinFloat(const char* name, T want, F consume)
+    {
+        // All ones is probability 1, and true for the bool that may precede it.
+        return Pin(name, want, std::vector<uint8_t>(Width(consume), 0xff), consume);
+    }
+
+    template <typename T, typename F>
+    T Pin(const char* name, T want, const std::vector<uint8_t>& bytes, F consume)
+    {
+        const Mode mode{fuzz_worst_case::g_state.mode};
+        T result;
+        if (mode == Mode::REPLAY_REWRITTEN) {
+            result = want;
+        } else if (Recording()) {
+            result = AddBack(bytes, /*pinned=*/true, consume);
+            if (result != want) {
+                fuzz_worst_case::WarnInexact("rounding keeps the original harness from getting exactly the pinned "
+                                             "floating point value; using the value that it gets");
+            }
+        } else {
+            if (mode == Mode::RECORD) NotMain();
+            result = consume(m_real);
+        }
+        // Any difference in the rewritten harness has been reported above.
+        const bool compare_value{mode != Mode::REPLAY_REWRITTEN};
+        fuzz_worst_case::Log({name, fuzz_worst_case::ToBits(result), 0}, compare_value);
+        return result;
+    }
+};
+
+#endif // FUZZ_WORST_CASE_RECORDER_H
