@@ -460,12 +460,13 @@ fn transform(src: &str) -> (String, Vec<Replacement>) {
             continue;
         }
 
-        // default: copy one byte
-        if c == b'\n' {
-            line += 1;
+        // default: copy one character, keeping multi-byte UTF-8 intact
+        let mut end = i + 1;
+        while !src.is_char_boundary(end) {
+            end += 1;
         }
-        out.push(c as char);
-        i += 1;
+        push_range!(i, end);
+        i = end;
     }
 
     (out, reps)
@@ -681,6 +682,13 @@ mod tests {
     fn char_literal_still_skipped() {
         let s = "if (c == ',') { x = fdp.ConsumeBool(); }";
         assert_eq!(t(s), "if (c == ',') { x = true; }");
+    }
+
+    #[test]
+    fn non_ascii_source_is_copied_unchanged() {
+        let s = "int caf\u{e9} = 1; \u{65e5}\u{672c} // \u{e9}\nauto z = \"\u{e9}\";\u{1f600}";
+        assert_eq!(t(s), s);
+        assert_eq!(t("\u{e9} = fdp.ConsumeBool();"), "\u{e9} = true;");
     }
 
     #[test]
