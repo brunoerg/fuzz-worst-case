@@ -29,7 +29,7 @@ Options:
 | Flag | Meaning |
 |---|---|
 | `-o, --output <FILE>` | write rewritten harness to `FILE` |
-| `-i, --in-place` | overwrite the harness, saving the original as `<FILE>.bak` |
+| `-i, --in-place` | overwrite the harness, saving the original as `<FILE>.bak`; refuses if that backup already exists |
 | `-q, --quiet` | suppress the change report on stderr |
 | `-h, --help` | usage |
 

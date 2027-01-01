@@ -21,6 +21,7 @@
 //! left untouched: they turn raw bytes into data and have no obvious scalar
 //! worst case.
 
+use std::io::{ErrorKind, Write};
 use std::process::ExitCode;
 
 #[derive(Debug)]
@@ -47,7 +48,8 @@ USAGE:\n\
 \n\
 OPTIONS:\n\
     -o, --output <FILE>   Write the rewritten harness to FILE\n\
-    -i, --in-place        Overwrite the harness in place (creates <FILE>.bak)\n\
+    -i, --in-place        Overwrite the harness in place (creates <FILE>.bak,\n\
+                          which must not exist yet)\n\
     -q, --quiet           Do not print the change report to stderr\n\
     -h, --help            Show this help\n\
 \n\
@@ -547,6 +549,22 @@ fn truncate(s: &str, n: usize) -> String {
     }
 }
 
+/// Write the backup, refusing to replace anything already at that path.
+fn write_backup(path: &str, contents: &str) -> Result<(), String> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| match e.kind() {
+            ErrorKind::AlreadyExists => {
+                format!("backup {path} already exists; move or remove it before using --in-place")
+            }
+            _ => format!("cannot write backup {path}: {e}"),
+        })?;
+    file.write_all(contents.as_bytes())
+        .map_err(|e| format!("cannot write backup {path}: {e}"))
+}
+
 fn run() -> Result<(), String> {
     let args = parse_args()?;
     let src = std::fs::read_to_string(&args.input)
@@ -560,7 +578,7 @@ fn run() -> Result<(), String> {
 
     if args.in_place {
         let backup = format!("{}.bak", args.input);
-        std::fs::write(&backup, &src).map_err(|e| format!("cannot write backup {backup}: {e}"))?;
+        write_backup(&backup, &src)?;
         std::fs::write(&args.input, &out).map_err(|e| format!("cannot write {}: {e}", args.input))?;
         if !args.quiet {
             eprintln!("fuzz-worst-case: wrote {} (backup at {})", args.input, backup);
