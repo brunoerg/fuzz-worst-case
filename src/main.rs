@@ -294,8 +294,11 @@ impl<'a> Source<'a> {
     /// list, guarding against mistaking `a < b` for a template.
     fn match_angle(&self, open: usize) -> Option<usize> {
         let mut depth = 0usize;
-        for i in open..self.toks.len() {
+        let mut i = open;
+        while i < self.toks.len() {
             match self.text(i) {
+                // `decltype(a.b)`, `(x > 1)`, `T{}`: brackets in here are not ours
+                "(" | "[" | "{" => i = self.match_delim(i)?,
                 "<" => depth += 1,
                 ">" => {
                     depth -= 1;
@@ -303,9 +306,10 @@ impl<'a> Source<'a> {
                         return Some(i);
                     }
                 }
-                ";" | ")" | "{" | "}" => return None,
+                ";" | ")" | "]" | "}" => return None,
                 _ => {}
             }
+            i += 1;
         }
         None
     }
@@ -789,6 +793,23 @@ mod tests {
     #[test]
     fn prefixed_char_literal_is_not_a_digit_separator() {
         assert_eq!(t("c = u8'a'; x = fdp.ConsumeBool();"), "c = u8'a'; x = true;");
+    }
+
+    #[test]
+    fn parentheses_in_template_arguments() {
+        assert_eq!(
+            t("x = provider.ConsumeIntegral<decltype(header.nVersion)>();"),
+            "x = std::numeric_limits<decltype(header.nVersion)>::max();"
+        );
+        assert_eq!(
+            t("x = p.ConsumeIntegralInRange<decltype(a->b(1, 2))>(0, 9);"),
+            "x = static_cast<decltype(a->b(1, 2))>(9);"
+        );
+        assert_eq!(
+            t("x = p.ConsumeIntegral<std::conditional_t<(N > 1), int, long>>();"),
+            "x = std::numeric_limits<std::conditional_t<(N > 1), int, long>>::max();"
+        );
+        assert_skipped("x = p.ConsumeIntegral<decltype(a)();", &["template arguments"]);
     }
 
     #[test]
