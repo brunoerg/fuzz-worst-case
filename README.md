@@ -165,17 +165,28 @@ loop after a few iterations, while the empty one reached all 10,000.
 
 `recorder.h` must come before `FuzzedDataProvider.h` in every source file that
 uses it, including the helpers in `test/fuzz/util.cpp`. Mixing both versions in
-one program is undefined behavior. So use a separate build directory and add
-`-include /path/to/recorder/recorder.h` to the C++ flags of the whole build. Use
-the recording copy in place of the harness, and link `recorder/main.cpp` instead
-of libFuzzer or the `main()` of `fuzz.cpp`. Select the target as usual:
+one program is undefined behavior. So use a separate source tree, in which the
+recording copy replaces the harness, and a separate build:
 
 ```sh
-FUZZ=rolling_bloom_filter ./record -o worst.bin
+clang++ -std=c++20 -O2 -fPIC -c recorder/main.cpp -o /path/to/main.o
+
+cmake -B build-record -DBUILD_FOR_FUZZING=ON \
+    -DAPPEND_CXXFLAGS="-include /path/to/recorder/recorder.h" \
+    -DFUZZ_LIBS=/path/to/main.o
+cmake --build build-record --target fuzz
+
+FUZZ=rolling_bloom_filter build-record/bin/fuzz -o worst.bin
 ```
 
-This was tried with `rolling_bloom_filter` and `bloom_filter`, by compiling the
-needed source files directly. It was not tried with Core's CMake build.
+Use absolute paths. `FUZZ_LIBS` links `recorder/main.cpp`, and Core then leaves
+out the `main()` of `fuzz.cpp`. Do not set `SANITIZERS=fuzzer`, which would add
+the one of libFuzzer. To run the inputs, build the original and the rewritten
+harness with the same options except `APPEND_CXXFLAGS` and `FUZZ_LIBS`.
+
+This was tried with `rolling_bloom_filter` and `bloom_filter` at commit
+`bc8779d0269c`, without the wallet and IPC, and with the other harnesses removed
+from `src/test/fuzz/CMakeLists.txt` to save time.
 
 ### Limits
 
