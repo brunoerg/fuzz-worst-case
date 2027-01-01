@@ -174,6 +174,8 @@ struct Token {
     /// 1-based line number of `start`.
     line: usize,
     is_ident: bool,
+    /// Part of a preprocessor directive, such as a macro definition.
+    in_directive: bool,
 }
 
 /// Tokenize `src`. An unterminated string or char literal extends to the end of
@@ -183,9 +185,17 @@ fn tokenize(src: &str) -> (Vec<Token>, Option<usize>) {
     let mut toks = Vec::new();
     let mut unterminated = None;
     let mut line = 1usize;
+    let mut at_line_start = true; // only whitespace and comments so far
+    let mut in_directive = false;
     let mut i = 0usize;
     while i < s.len() {
         let c = s[i];
+        if c == b'\n' {
+            at_line_start = true;
+            // A directive ends with its line, unless a backslash continues it.
+            let before = src[..i].strip_suffix('\r').unwrap_or(&src[..i]);
+            in_directive &= before.ends_with('\\');
+        }
         let mut is_token = true;
         let end = if c.is_ascii_whitespace() {
             is_token = false;
@@ -209,7 +219,9 @@ fn tokenize(src: &str) -> (Vec<Token>, Option<usize>) {
             i + OPERATORS.iter().find(|op| src[i..].starts_with(**op)).map_or(1, |op| op.len())
         };
         if is_token {
-            toks.push(Token { start: i, end, line, is_ident: is_ident_start(c) });
+            in_directive |= at_line_start && c == b'#';
+            at_line_start = false;
+            toks.push(Token { start: i, end, line, is_ident: is_ident_start(c), in_directive });
         }
         line += s[i..end].iter().filter(|&&b| b == b'\n').count();
         i = end;
@@ -450,11 +462,20 @@ fn transform(src: &str) -> (String, Vec<Replacement>, Vec<Skipped>) {
             i += 1;
             continue;
         }
-        let result = if source.text(i) == "LIMITED_WHILE" {
+        let result = if source.toks[i].in_directive {
+            Err("macro definitions and other preprocessor directives are not rewritten".to_string())
+        } else if source.text(i) == "LIMITED_WHILE" {
             source.rewrite_limited_while(i)
         } else {
             source.rewrite_consume(i)
         };
+        // Replacing a span such as `f(\n#ifdef X\n...)` would drop directives.
+        let result = result.and_then(|rw| {
+            if source.toks[rw.first..=rw.last].iter().any(|t| t.in_directive) {
+                return Err("contains a preprocessor directive".to_string());
+            }
+            Ok(rw)
+        });
         match result {
             Ok(rw) => {
                 let (start, end) = (source.toks[rw.first].start, source.toks[rw.last].end);
@@ -810,6 +831,27 @@ mod tests {
             "x = std::numeric_limits<std::conditional_t<(N > 1), int, long>>::max();"
         );
         assert_skipped("x = p.ConsumeIntegral<decltype(a)();", &["template arguments"]);
+    }
+
+    #[test]
+    fn macro_definitions_are_left_unchanged() {
+        // As in Bitcoin Core's fuzz.h.
+        let s = "#define LIMITED_WHILE(condition, limit) \\\n    for (unsigned _count{limit}; (condition) && _count; --_count)\n";
+        assert_skipped(s, &["macro definition"]);
+        assert_skipped("  # define X(p) \\\r\n  f(p.ConsumeBool(), \\\r\n  1)\r\n", &["macro definition"]);
+        // The directive ends with its line.
+        assert_eq!(
+            t(&format!("{s}LIMITED_WHILE(x, 10) {{}}")),
+            format!("{s}LIMITED_WHILE(true, 10) {{}}")
+        );
+    }
+
+    #[test]
+    fn directives_inside_a_call_are_not_dropped() {
+        assert_skipped(
+            "x = fdp.ConsumeIntegralInRange<int>(0,\n#ifdef A\n  1\n#else\n  2\n#endif\n);",
+            &["preprocessor directive"],
+        );
     }
 
     #[test]
