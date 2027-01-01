@@ -9,6 +9,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
@@ -48,7 +49,10 @@ struct Harness(PathBuf);
 impl Harness {
     fn build(name: &str) -> Option<Self> {
         let cxx = compiler()?;
-        let dir = std::env::temp_dir().join(format!("fuzz-worst-case-record-{}-{name}", std::process::id()));
+        // Tests that run at the same time may use the same harness.
+        static BUILDS: AtomicU32 = AtomicU32::new(0);
+        let id = format!("{}-{}", std::process::id(), BUILDS.fetch_add(1, Ordering::Relaxed));
+        let dir = std::env::temp_dir().join(format!("fuzz-worst-case-record-{id}-{name}"));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let harness = Harness(dir);
@@ -190,4 +194,52 @@ fn forced_values_are_encoded_exactly() {
     let out = Command::new(&program).output().unwrap();
     let _ = fs::remove_file(&program);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
+/// The number of runs that a search reports.
+fn runs(out: &Output) -> u32 {
+    let stderr = stderr(out);
+    let (_, rest) = stderr.split_once("search: ").unwrap_or_else(|| panic!("{stderr}"));
+    rest.split(' ').next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn search_finds_expensive_selectors() {
+    let Some(harness) = Harness::build("selector") else { return };
+    // The pinned selector takes its last case, and the other one the first.
+    assert_eq!(harness.observe(b""), "work 0\n");
+
+    let out = harness.record(&["-S"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stderr(&out).contains("checked: the input reproduces"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("the rewritten harness does not follow"), "{}", stderr(&out));
+    assert_eq!(harness.run("original", "input"), "work 21\n", "{}", stderr(&out));
+}
+
+#[test]
+fn search_stops_after_the_given_trials() {
+    let Some(harness) = Harness::build("selector") else { return };
+    fs::write(harness.0.join("seed"), b"abc").unwrap();
+    for trials in [2, 50] {
+        let out = harness.record(&["-S", "--trials", &trials.to_string(), "-s", "seed", "-s", "original"]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        assert!(runs(&out) <= trials, "{}", stderr(&out));
+    }
+    // Without -S, the option would have no effect.
+    assert_eq!(harness.record(&["--trials", "50"]).status.code(), Some(1));
+}
+
+#[test]
+fn search_goes_on_after_failed_runs() {
+    // The loop only ends if its condition is not pinned to true.
+    let Some(harness) = Harness::build("endless") else { return };
+    let out = harness.record(&["-S", "-m", "1000"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stderr(&out).contains("seed (empty): no exact input"), "{}", stderr(&out));
+
+    // Here every run fails, which ends like without a search.
+    let Some(harness) = Harness::build("no_exact_input") else { return };
+    let out = harness.record(&["-S"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("input for the original harness is not exact"), "{}", stderr(&out));
 }
