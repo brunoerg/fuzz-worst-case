@@ -9,6 +9,9 @@ could ever choose — useful for profiling, finding accidental time bombs, and
 reasoning about worst-case runtime without waiting for the fuzzer to discover
 the bad input on its own.
 
+It can also [generate the input](#generating-the-input) that makes the original
+harness take that path.
+
 ## Usage
 
 ```sh
@@ -30,6 +33,7 @@ Options:
 |---|---|
 | `-o, --output <FILE>` | write rewritten harness to `FILE`; refuses if that is the input file |
 | `-i, --in-place` | overwrite the harness, saving the original as `<FILE>.bak`; refuses if that backup already exists |
+| `-r, --record` | write a copy that [records its input](#generating-the-input) instead of the rewritten harness |
 | `-q, --quiet` | suppress the change report and warnings on stderr |
 | `-h, --help` | usage |
 
@@ -62,8 +66,8 @@ parts of `cond` that the input decides are replaced, and the guards stay:
 because every pinned value already assumes that the input has not run out: an
 exhausted provider returns the minimum, not the maximum. The result is reachable
 by an input that is long enough to still have data at every iteration. A fuzzer
-with a smaller `-max_len` cannot produce that input. When running the rewritten
-harness, give it enough data for the calls that are not pinned.
+with a smaller `-max_len` cannot produce that input. The next
+section shows how to generate the inputs for both harnesses.
 
 Other uses of `remaining_bytes()` in the condition, and `Consume*` calls other
 than `ConsumeBool()`, are left unchanged with a warning. `remaining_bytes()`
@@ -105,6 +109,98 @@ Other `Consume*` helpers (`ConsumeBytes`, `ConsumeRandomLengthString`,
 raw bytes into structured data and have no obvious scalar worst case. They are
 not reported.
 
+## Generating the input
+
+The rewritten harness still reads input for the calls that are not pinned, and it
+should correspond to an input that the fuzzer could produce. Both inputs can be
+generated. Which bytes they need depends on the order of the calls at runtime, so
+the harness has to run once, in a copy that records what it consumes:
+
+```sh
+# 1. write a copy in which the pinned calls are renamed (ConsumeBool -> PinBool)
+fuzz-worst-case --record harness.cpp -o record.cpp
+
+# 2. compile it with the recording FuzzedDataProvider, without libFuzzer
+clang++ -std=c++20 -include recorder/recorder.h record.cpp recorder/main.cpp -o record
+
+# 3. write the inputs
+./record -o worst.bin -s seed.bin
+```
+
+| File | Run it with |
+|---|---|
+| `worst.bin` | the **original** harness: every pinned call returns its worst-case value |
+| `worst.bin.rewritten` | the **rewritten** harness: the same without the bytes of the pinned calls, which it does not read |
+
+Do not swap them: each harness would read the bytes meant for other calls.
+
+`recorder/main.cpp` then runs the harness on both, decoding them like the real
+`FuzzedDataProvider`, and checks that every call returns what was recorded.
+
+| Flag of `record` | Meaning |
+|---|---|
+| `-o <FILE>` | write `<FILE>` and `<FILE>.rewritten`, replacing existing files |
+| `-s <SEED>` | input to read for the calls that are not pinned |
+| `-m <MAX_LEN>` | give up if the input gets larger than this (default 1048576, the most that libFuzzer uses unless `-max_len` is set) |
+| `-n` | skip the check, which runs the harness two more times |
+| `-- <ARGS>` | pass the rest to `LLVMFuzzerInitialize` |
+
+The exit code is 0 if no problem was found, 1 if nothing was written, and 2 if
+they were written but are not exact, with a warning that says why.
+
+### The seed
+
+Calls that are not pinned, such as `ConsumeBytes()`, the choice in `CallOneOf()`
+and everything in helpers like those in Bitcoin Core's `util.h`, read the seed as
+the rewritten harness would. When it runs out they get zero bytes, and
+`ConsumeRandomLengthString()` ends its string. The seed is empty by default.
+
+So the result is the worst case only for the pinned values, and **the seed
+matters**. Compare several: none, large corpus inputs, and inputs saved as
+`worst.bin.rewritten`. Random bytes are often bad, because a harness may stop
+early on invalid data. In Bitcoin Core's `bloom_filter`, a random seed ended the
+loop after a few iterations, while the empty one reached all 10,000.
+
+### Bitcoin Core
+
+`recorder.h` must come before `FuzzedDataProvider.h` in every source file that
+uses it, including the helpers in `test/fuzz/util.cpp`. Mixing both versions in
+one program is undefined behavior. So use a separate build directory and add
+`-include /path/to/recorder/recorder.h` to the C++ flags of the whole build. Use
+the recording copy in place of the harness, and link `recorder/main.cpp` instead
+of libFuzzer or the `main()` of `fuzz.cpp`. Select the target as usual:
+
+```sh
+FUZZ=rolling_bloom_filter ./record -o worst.bin
+```
+
+This was tried with `rolling_bloom_filter` and `bloom_filter`, by compiling the
+needed source files directly. It was not tried with Core's CMake build.
+
+### Limits
+
+- Some pinned runs have no input. If the harness consumes input after
+  `ConsumeRemainingBytes()`, or after a check saw that none is left, the values of
+  the later calls cannot be reproduced. This is reported.
+- `remaining_bytes()` returns what is left of the seed while recording, since the
+  later calls are not known yet. If only the number differs, and not the calls,
+  there is a note. Comparing it with 0 is fine.
+- Only the first `FuzzedDataProvider` over the whole input is recorded. Pinned
+  calls of others, for example over bytes from the first, are reported.
+- `ConsumeFloatingPointInRange()` may round to a value next to the maximum. This
+  is reported, and the input gives the rounded value.
+- If the harness crashes, does not terminate, or passes a minimum above the
+  maximum, no input is written. A harness that hangs without calling the provider
+  has to be interrupted.
+- The harness must be deterministic, and must not depend on earlier runs in the
+  same process. Input that it reads without a `FuzzedDataProvider` is not seen.
+- C++ does not fix the order in which arguments such as `f(x.ConsumeBool(),
+  x.ConsumeIntegral<int>())` are evaluated. Use the same compiler to record and to
+  run. Clang and GCC differ here.
+- A call in the lower bound of a pinned range is dropped by the rewritten harness,
+  so its input may be wrong. `--record` warns about this.
+- A fuzzer whose `-max_len` is below the size of `worst.bin` cannot find it.
+
 ## How it works
 
 The tool is a single-pass, dependency-free scanner (no external crates). It is
@@ -142,3 +238,7 @@ locating and rewriting these calls:
 ```sh
 cargo test
 ```
+
+The tests in `tests/record.rs` compile small harnesses, so they need a compiler
+that finds `<fuzzer/FuzzedDataProvider.h>`, such as clang. Set `CXX` to choose it.
+Without one they are skipped.
