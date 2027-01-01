@@ -20,7 +20,8 @@ harness take that path, and [time](#timing) both.
    or may never end a loop.
 2. [**Generate the input**](#generating-the-input) with a recording copy of the
    harness. This gives one file for the original harness and one for the
-   rewritten harness. Try several seeds.
+   rewritten harness. Try several seeds, or [search](#searching-for-a-slow-input)
+   for an input that is slower still.
 3. [**Time**](#timing) both harnesses, each on its own file, and compare with
    inputs from the corpus.
 
@@ -175,6 +176,7 @@ Do not swap them: each harness would read the bytes meant for other calls.
 | `-s <SEED>` | input to read for the calls that are not pinned |
 | `-m <MAX_LEN>` | give up if the input gets larger than this (default 1048576, the most that libFuzzer uses unless `-max_len` is set) |
 | `-n` | skip the check, which runs the harness two more times |
+| `-S` | [search](#searching-for-a-slow-input) for a slow input |
 | `-- <ARGS>` | pass the rest to `LLVMFuzzerInitialize` |
 
 The exit code is 0 if no problem was found, 1 if nothing was written, and 2 if
@@ -192,6 +194,69 @@ matters**. Compare several: none, large corpus inputs, and inputs saved as
 `worst.bin.rewritten`. Random bytes are often bad, because a harness may stop
 early on invalid data. In Bitcoin Core's `bloom_filter`, a random seed ended the
 loop after a few iterations, while the empty one reached all 10,000.
+
+### Searching for a slow input
+
+The largest value is a good guess for a length or a loop limit, but not for a
+selector: a `switch` value, a command byte or the index of `CallOneOf()`. There it
+picks the last case, which is often a cheap one. Selectors that are not pinned
+follow the seed, which is no better. With `-S`, the recording program tries other
+values, and keeps those that make the **original** harness slower:
+
+```sh
+./record -S -o worst.bin -s corpus/seed1 -s corpus/seed2 --seconds 300
+```
+
+| Search option | Meaning |
+|---|---|
+| `-s <SEED>` | may be repeated, each seed is a starting point (default: the empty one) |
+| `--trials <N>` | stop after running the harness `N` times (default 20000) |
+| `--seconds <T>` | stop after `T` seconds (default 120) |
+| `--max-choices <K>` | try every value of a call that has at most `K` of them (default 256) |
+| `--passes <P>` | go through all calls up to `P` times (default 3) |
+
+Every integer, `bool`, enum and array pick that is read from the whole input is a
+decision, whether it is pinned or not. The search
+
+1. records each seed as without `-S`. The slowest of these is the baseline. It
+   also prints how long the original harness takes on the seed itself;
+2. gives all decisions with few values the same one: all the first, all the
+   second, and so on. This uses at most half of the budget;
+3. starts from the slowest run so far, and changes one decision after the other.
+   It tries every value, or, if there are more than `K`, the smallest and largest
+   two and the middle.
+
+A candidate counts only if the original harness makes exactly the recorded calls
+on its input, and it stays within `-m`. Its cost is the CPU time of that run on
+the main thread, the shortest of several if it is short. It has to be 2% above
+that of the best one, also when both are measured again in turns, since the
+speed of the machine can change during the search. At the end, the best run is
+recorded again, written and checked as usual. These last runs, and at least one
+recording, are made even if the budget is used up.
+
+Limits:
+
+- Only scalars are searched. Byte strings, and so everything that is deserialized
+  from them, come from the seed. Zero bytes are often invalid, and the harness may
+  then stop early. **Pass corpus inputs as seeds**, such as the slowest ones.
+- The result is a local optimum. A change that helps only together with another one
+  is not found, unless both have the same value in step 2.
+- The result can be faster than a seed is by itself, because the search starts with
+  the pinned values instead of those that the seed has for these calls. Then the
+  seed is the better input. Compare the best cost with the printed times.
+- Decisions are numbered in the order of the calls. If a value changes the control
+  flow, the later numbers belong to other calls. Candidates are always measured as
+  a whole, so the result is right, but values found before may be lost.
+- A harness with many calls or slow runs needs a larger budget to get through all
+  decisions once.
+- All runs are made in one process. Times can depend on what earlier runs left
+  behind, and a harness that crashes on a candidate ends the search, with nothing
+  written. Compare the result with the slowest corpus inputs in separate processes,
+  with [`scripts/compare.sh`](#timing).
+- **The rewritten harness does not follow the searched values.** It has the largest
+  ones compiled in. If the search changed a pinned call, a note says so, and
+  `<FILE>.rewritten` is written but not checked. Then use only `<FILE>`, with the
+  original harness.
 
 ### Bitcoin Core
 
@@ -317,7 +382,9 @@ locating and rewriting these calls:
   iteration counts and allocation sizes, where *max* is the worst value — but in
   rare cases the slow path is the *minimum* of a range, or a particular
   `CallOneOf` branch. `CallOneOf` selection is intentionally left alone because
-  which branch is most expensive is harness-specific.
+  which branch is most expensive is harness-specific. A
+  [search](#searching-for-a-slow-input) can find these, but only for the input of
+  the original harness.
 - `while (x.remaining_bytes() > 0)` is left unchanged, but pinned calls in its
   body no longer consume input. If nothing else in the body does, the loop may
   not end. This is not reported.
