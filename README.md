@@ -10,7 +10,39 @@ reasoning about worst-case runtime without waiting for the fuzzer to discover
 the bad input on its own.
 
 It can also [generate the input](#generating-the-input) that makes the original
-harness take that path.
+harness take that path, and [time](#timing) both.
+
+## Workflow
+
+1. **Rewrite** the harness, and read the warnings on stderr. They point at calls
+   that were [left unchanged](#receivers-and-skipped-calls), and at pinned calls
+   that [may not be the worst case](#pinned-calls-that-may-not-be-the-worst-case)
+   or may never end a loop.
+2. [**Generate the input**](#generating-the-input) with a recording copy of the
+   harness. This gives one file for the original harness and one for the
+   rewritten harness. Try several seeds.
+3. [**Time**](#timing) both harnesses, each on its own file, and compare with
+   inputs from the corpus.
+
+```sh
+fuzz-worst-case harness.cpp -o rewritten.cpp
+fuzz-worst-case --record harness.cpp -o record.cpp
+
+# main.cpp calls LLVMFuzzerTestOneInput() on a file, like tests/harness/main.cpp
+clang++ -std=c++20 -O2 harness.cpp main.cpp -o original
+clang++ -std=c++20 -O2 rewritten.cpp main.cpp -o rewritten
+clang++ -std=c++20 -O2 -include recorder/recorder.h record.cpp recorder/main.cpp -o record
+
+./record -o worst.bin
+scripts/compare.sh ./original ./rewritten worst.bin corpus/some_input
+```
+
+The generated input is a real input of the original harness: if it is slow there,
+a fuzzer could find it. A rewritten harness that is slow without such an input
+proves less. The main limits are that only the pinned calls are at their worst
+case, while [the seed](#the-seed) decides the rest, that the largest value is
+[not always the slowest](#caveats), and that [some runs have no
+input](#limits).
 
 ## Usage
 
@@ -181,7 +213,7 @@ FUZZ=rolling_bloom_filter build-record/bin/fuzz -o worst.bin
 
 Use absolute paths. `FUZZ_LIBS` links `recorder/main.cpp`, and Core then leaves
 out the `main()` of `fuzz.cpp`. Do not set `SANITIZERS=fuzzer`, which would add
-the one of libFuzzer. To run the inputs, build the original and the rewritten
+the one of libFuzzer. For [timing](#timing), build the original and the rewritten
 harness with the same options except `APPEND_CXXFLAGS` and `FUZZ_LIBS`.
 
 This was tried with `rolling_bloom_filter` and `bloom_filter` at commit
@@ -211,6 +243,55 @@ from `src/test/fuzz/CMakeLists.txt` to save time.
 - A call in the lower bound of a pinned range is dropped by the rewritten harness,
   so its input may be wrong. `--record` warns about this.
 - A fuzzer whose `-max_len` is below the size of `worst.bin` cannot find it.
+
+## Timing
+
+`scripts/compare.sh` runs both harnesses on the generated input:
+
+```sh
+scripts/compare.sh [-n <N>] <ORIGINAL> <REWRITTEN> <INPUT> [<EXTRA>...]
+```
+
+| Argument | Meaning |
+|---|---|
+| `<ORIGINAL>` | binary of the original harness, runs `<INPUT>` |
+| `<REWRITTEN>` | binary of the rewritten harness, runs `<INPUT>.rewritten` |
+| `<INPUT>` | the file passed to `record -o`, which wrote both |
+| `<EXTRA>...` | more inputs for the original harness, such as corpus files; if `<EXTRA>.rewritten` exists, the rewritten harness runs that |
+| `-n <N>` | timed runs of each (default 10), after one that is not counted |
+
+It does not build the binaries. They must run the file given as their only
+argument, as libFuzzer and the `main()` of Bitcoin Core's `fuzz.cpp` do, and
+should be built with the same flags. Environment variables such as `FUZZ` are
+passed on. The script needs bash 5, and stops if a run fails.
+
+This is Bitcoin Core's `rolling_bloom_filter`, built as [above](#bitcoin-core)
+with `-DCMAKE_BUILD_TYPE=Release`. `empty` was generated without a seed, and
+`random` with the 200 kB of random bytes in `seed`:
+
+```
+$ FUZZ=rolling_bloom_filter scripts/compare.sh -n 50 fuzz-orig fuzz-rewr empty random seed
+50 timed runs each; ratio = median / median of the first row
+harness       median ms       min ms    ratio  input
+original           3.23         3.11     1.00  ./empty
+rewritten          3.39         3.13     1.05  ./empty.rewritten
+original           1.82         1.58     0.56  (empty)
+original          10.00         8.86     3.09  ./random
+rewritten          9.75         8.79     3.02  ./random.rewritten
+original           8.77         8.17     2.71  ./seed
+```
+
+- The rewritten harness should take about as long as the original on its own
+  input. If it is much slower, check the warnings of the rewrite and of `record`.
+- `(empty)` is the original harness on an empty file. That is mostly startup,
+  which is part of every time. When the other rows are close to it, the ratios say
+  little about the harness.
+- An `<EXTRA>` with a ratio above 1 is slower than the generated input, so that
+  input is not the worst case. Here the seed matters more than the pinned values:
+  `random` is three times as slow as `empty`, and only a little slower than the
+  seed itself.
+- Runs take turns, so that other load on the machine affects all rows. Small
+  differences are still noise. For short runs use a larger `-n`.
 
 ## How it works
 
@@ -252,4 +333,7 @@ cargo test
 
 The tests in `tests/record.rs` compile small harnesses, so they need a compiler
 that finds `<fuzzer/FuzzedDataProvider.h>`, such as clang. Set `CXX` to choose it.
-Without one they are skipped.
+Without one they are skipped. Those in
+`tests/compare.rs` need bash 5.
+
+CI also runs `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`.
