@@ -25,6 +25,7 @@
 #endif
 #undef FuzzedDataProvider
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -103,32 +104,55 @@ struct State {
 
     bool inexact{false};
     unsigned warnings{0};
+
+    // For the search, which makes many runs and goes on after a failed one.
+    bool searching{false}; //!< do not exit if a run fails, and print nothing
+    bool stopped{false};   //!< the current run failed
+    std::chrono::steady_clock::time_point deadline{std::chrono::steady_clock::time_point::max()};
+    unsigned calls_until_clock{0};
 };
 
 inline State g_state;
+
+/// End a run that failed. While searching this returns, and the harness goes on
+/// as if its input had ended, which is how it gets to an end by itself. Throwing
+/// is no option, since many helpers in Bitcoin Core are noexcept.
+inline void Stop(int exit_code)
+{
+    if (g_state.searching) {
+        g_state.mode = Mode::OFF;
+        g_state.stopped = true;
+        return;
+    }
+    std::fflush(nullptr);
+    std::_Exit(exit_code);
+}
 
 /// Report something that makes the generated input differ from the pinned run.
 inline void WarnInexact(const char* what)
 {
     constexpr unsigned MAX_WARNINGS{5};
     g_state.inexact = true;
+    if (g_state.searching) return;
     if (++g_state.warnings > MAX_WARNINGS) return; // the call may be in a long loop
     std::fprintf(stderr, "warning: call #%zu: %s\n", g_state.events.size() + 1, what);
     if (g_state.warnings == MAX_WARNINGS) std::fprintf(stderr, "  Further warnings of this kind are not shown.\n");
 }
 
-[[noreturn]] inline void Fail(const char* what)
+inline void Fail(const char* what)
 {
-    std::fprintf(stderr, "error: call #%zu: %s; no input written\n", g_state.events.size() + 1, what);
-    std::fflush(nullptr);
-    std::_Exit(EXIT_NOTHING_WRITTEN);
+    if (!g_state.searching) {
+        std::fprintf(stderr, "error: call #%zu: %s; no input written\n", g_state.events.size() + 1, what);
+    }
+    Stop(EXIT_NOTHING_WRITTEN);
 }
 
 /// The replay has left the recorded path, so going on is pointless and might
 /// not even terminate.
-[[noreturn]] inline void Diverged(const Event& got)
+inline void Diverged(const Event& got)
 {
     const State& s{g_state};
+    if (s.searching) return Stop(EXIT_NOT_EXACT);
     std::fprintf(stderr, "warning: the input for the %s harness is not exact\n",
                  s.mode == Mode::REPLAY_ORIGINAL ? "original" : "rewritten");
     if (s.next_event >= s.events.size()) {
@@ -142,8 +166,7 @@ inline void WarnInexact(const char* what)
     }
     std::fprintf(stderr, "  There may be no exact input, for example if the harness consumes input after\n"
                          "  a call that takes all of it, or after seeing that none remains.\n");
-    std::fflush(nullptr);
-    std::_Exit(EXIT_NOT_EXACT);
+    Stop(EXIT_NOT_EXACT);
 }
 
 /// Record the result of a call, or compare it to the recorded one.
@@ -151,16 +174,20 @@ inline void Log(const Event& event, bool compare_value = true)
 {
     State& s{g_state};
     if (s.mode == Mode::OFF) return;
+    if (s.searching && s.calls_until_clock-- == 0) {
+        s.calls_until_clock = 1000;
+        if (std::chrono::steady_clock::now() > s.deadline) return Fail("out of time");
+    }
     if (s.mode == Mode::RECORD) {
         // Loops that consume nothing would otherwise use up the memory.
-        if (s.events.size() >= (size_t{1} << 25)) Fail("too many calls, the harness may not terminate");
+        if (s.events.size() >= (size_t{1} << 25)) return Fail("too many calls, the harness may not terminate");
         s.events.push_back(event);
         return;
     }
-    if (s.next_event >= s.events.size()) Diverged(event);
+    if (s.next_event >= s.events.size()) return Diverged(event);
     const Event& want{s.events[s.next_event]};
-    if (std::strcmp(want.name, event.name) != 0) Diverged(event);
-    if (compare_value && (want.value != event.value || want.size != event.size)) Diverged(event);
+    if (std::strcmp(want.name, event.name) != 0) return Diverged(event);
+    if (compare_value && (want.value != event.value || want.size != event.size)) return Diverged(event);
     ++s.next_event;
 }
 
@@ -263,7 +290,7 @@ public:
             const std::vector<uint8_t> chunk{TakeFront(num_bytes)};
             written = Decode(chunk, [&](Real& r) { return r.ConsumeData(destination, num_bytes); });
         } else {
-            written = m_real.ConsumeData(destination, num_bytes);
+            written = Input().ConsumeData(destination, num_bytes);
         }
         fuzz_worst_case::Log(fuzz_worst_case::BytesEvent("ConsumeData", destination, written));
         return written;
@@ -277,7 +304,7 @@ public:
     {
         // The real one reserves the smaller of max_length and the input left.
         const auto consume{[&](Real& r) { return r.ConsumeRandomLengthString(max_length); }};
-        const std::string result{Recording() ? Decode(TakeString(max_length), consume) : consume(m_real)};
+        const std::string result{Recording() ? Decode(TakeString(max_length), consume) : consume(Input())};
         fuzz_worst_case::Log(fuzz_worst_case::BytesEvent("ConsumeRandomLengthString", result.data(), result.size()));
         return result;
     }
@@ -295,7 +322,7 @@ public:
     template <typename T>
     T ConsumeIntegralInRange(T min, T max)
     {
-        CheckRange(min, max);
+        if (!CheckRange(min, max)) return min;
         return Choose("ConsumeIntegralInRange", min, Range(min, max),
                       [&](Real& r) { return r.ConsumeIntegralInRange<T>(min, max); });
     }
@@ -309,7 +336,7 @@ public:
     template <typename T>
     T ConsumeFloatingPointInRange(T min, T max)
     {
-        CheckRange(min, max);
+        if (!CheckRange(min, max)) return min;
         return Scalar("ConsumeFloatingPointInRange",
                       [&](Real& r) { return r.ConsumeFloatingPointInRange<T>(min, max); });
     }
@@ -354,7 +381,7 @@ public:
     size_t remaining_bytes()
     {
         auto& s{fuzz_worst_case::g_state};
-        const size_t remaining{m_real.remaining_bytes()};
+        const size_t remaining{Input().remaining_bytes()};
         // While recording, the bytes for later calls are not known yet. So the
         // number may differ in the replay, which matters for certain only if
         // one of them is zero.
@@ -387,7 +414,7 @@ public:
     template <typename T>
     T PinIntegralInRange(T min, T max)
     {
-        CheckRange(min, max);
+        if (!CheckRange(min, max)) return min;
         return PinChoice("PinIntegralInRange", max, Range(min, max),
                          [&](Real& r) { return r.ConsumeIntegralInRange<T>(min, max); });
     }
@@ -415,7 +442,7 @@ public:
     template <typename T>
     T PinFloatingPointInRange(T min, T max)
     {
-        CheckRange(min, max);
+        if (!CheckRange(min, max)) return min;
         return PinFloat("PinFloatingPointInRange", max,
                         [&](Real& r) { return r.ConsumeFloatingPointInRange<T>(min, max); });
     }
@@ -424,7 +451,7 @@ public:
     bool PinInputLeft()
     {
         auto& s{fuzz_worst_case::g_state};
-        bool result{m_real.remaining_bytes() > 0};
+        bool result{Input().remaining_bytes() > 0};
         if (Recording()) {
             s.input_left_last = true;
             result = true;
@@ -441,6 +468,13 @@ private:
     Real m_real;          //!< over the seed while recording
     bool m_is_main{false}; //!< reads the whole input, rather than some other data
 
+    /// What to read from if not recording: nothing is left after a failure.
+    Real& Input()
+    {
+        if (m_is_main && fuzz_worst_case::g_state.stopped) (void)m_real.ConsumeRemainingBytes<uint8_t>();
+        return m_real;
+    }
+
     bool Recording() const { return m_is_main && fuzz_worst_case::g_state.mode == Mode::RECORD; }
 
     static void NotMain()
@@ -449,12 +483,17 @@ private:
                                      "input; not recorded, it returns what its own data says");
     }
 
+    /// Whether to go on with the call. The real provider aborts if the minimum
+    /// is above the maximum, so a run that failed must not get there.
     template <typename T>
-    void CheckRange(T min, T max) const
+    static bool CheckRange(T min, T max)
     {
-        if (min > max && fuzz_worst_case::g_state.mode == Mode::RECORD) {
+        const auto& s{fuzz_worst_case::g_state};
+        if (min <= max) return true;
+        if (s.mode == Mode::RECORD) {
             fuzz_worst_case::Fail("the minimum is above the maximum, where the original harness aborts");
         }
+        return !s.stopped;
     }
 
     /// Run `consume` on the real provider over just `chunk`.
@@ -530,7 +569,7 @@ private:
     template <typename F>
     Result<F> Bytes(const char* name, size_t num_bytes, F consume)
     {
-        Result<F> result = Recording() ? Decode(TakeFront(num_bytes), consume) : consume(m_real);
+        Result<F> result = Recording() ? Decode(TakeFront(num_bytes), consume) : consume(Input());
         fuzz_worst_case::Log(fuzz_worst_case::BytesEvent(name, result.data(), result.size()));
         return result;
     }
@@ -574,7 +613,7 @@ private:
     Result<F> Scalar(const char* name, F consume)
     {
         const Result<F> result{Recording() ? AddBack(TakeBack(Width(consume)), /*pinned=*/false, consume) :
-                                             consume(m_real)};
+                                             consume(Input())};
         fuzz_worst_case::Log({name, fuzz_worst_case::ToBits(result), 0});
         return result;
     }
@@ -654,7 +693,7 @@ private:
             }
         } else {
             if (mode == Mode::RECORD) NotMain();
-            result = consume(m_real);
+            result = consume(Input());
         }
         // Any difference in the rewritten harness has been reported above.
         const bool compare_value{mode != Mode::REPLAY_REWRITTEN};
