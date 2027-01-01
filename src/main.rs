@@ -262,8 +262,25 @@ fn is_scalar_consume(name: &str) -> bool {
 fn is_keyword(word: &str) -> bool {
     matches!(
         word,
-        "return" | "co_return" | "co_yield" | "co_await" | "throw" | "case" | "else" | "do" | "template"
-            | "new" | "delete" | "sizeof" | "and" | "or" | "not" | "xor" | "bitand" | "bitor" | "compl"
+        "return"
+            | "co_return"
+            | "co_yield"
+            | "co_await"
+            | "throw"
+            | "case"
+            | "else"
+            | "do"
+            | "template"
+            | "new"
+            | "delete"
+            | "sizeof"
+            | "and"
+            | "or"
+            | "not"
+            | "xor"
+            | "bitand"
+            | "bitor"
+            | "compl"
     )
 }
 
@@ -755,18 +772,13 @@ fn truncate(s: &str, n: usize) -> String {
 
 /// Write the backup, refusing to replace anything already at that path.
 fn write_backup(path: &str, contents: &str) -> Result<(), String> {
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| match e.kind() {
-            ErrorKind::AlreadyExists => {
-                format!("backup {path} already exists; move or remove it before using --in-place")
-            }
-            _ => format!("cannot write backup {path}: {e}"),
-        })?;
-    file.write_all(contents.as_bytes())
-        .map_err(|e| format!("cannot write backup {path}: {e}"))
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| match e.kind() {
+        ErrorKind::AlreadyExists => {
+            format!("backup {path} already exists; move or remove it before using --in-place")
+        }
+        _ => format!("cannot write backup {path}: {e}"),
+    })?;
+    file.write_all(contents.as_bytes()).map_err(|e| format!("cannot write backup {path}: {e}"))
 }
 
 /// Do both paths name the same existing file, possibly through a link?
@@ -786,8 +798,7 @@ fn is_same_file(a: &str, b: &str) -> bool {
 
 fn run() -> Result<(), String> {
     let args = parse_args()?;
-    let src = std::fs::read_to_string(&args.input)
-        .map_err(|e| format!("cannot read {}: {e}", args.input))?;
+    let src = std::fs::read_to_string(&args.input).map_err(|e| format!("cannot read {}: {e}", args.input))?;
 
     if let Some(o) = &args.output {
         if is_same_file(&args.input, o) {
@@ -860,18 +871,12 @@ mod tests {
 
     #[test]
     fn nested_call_in_range_arg() {
-        assert_eq!(
-            t("a = fdp.ConsumeIntegralInRange<int>(0, f(g(1, 2), 3));"),
-            "a = static_cast<int>(f(g(1, 2), 3));"
-        );
+        assert_eq!(t("a = fdp.ConsumeIntegralInRange<int>(0, f(g(1, 2), 3));"), "a = static_cast<int>(f(g(1, 2), 3));");
     }
 
     #[test]
     fn limited_while_basic() {
-        assert_eq!(
-            t("LIMITED_WHILE(fdp.ConsumeBool(), 100) {"),
-            "LIMITED_WHILE(true, 100) {"
-        );
+        assert_eq!(t("LIMITED_WHILE(fdp.ConsumeBool(), 100) {"), "LIMITED_WHILE(true, 100) {");
     }
 
     #[test]
@@ -963,10 +968,7 @@ mod tests {
     #[test]
     fn enum_and_probability() {
         assert_eq!(t("auto e = fdp.ConsumeEnum<MyEnum>();"), "auto e = MyEnum::kMaxValue;");
-        assert_eq!(
-            t("auto p = fdp.ConsumeProbability<double>();"),
-            "auto p = static_cast<double>(1);"
-        );
+        assert_eq!(t("auto p = fdp.ConsumeProbability<double>();"), "auto p = static_cast<double>(1);");
     }
 
     #[test]
@@ -1046,10 +1048,7 @@ mod tests {
             assert_eq!(t(&format!("if (!{recv}.ConsumeBool()) {{}}")), "if (!true) {}", "{recv}");
         }
         assert_eq!(t("return::fdp.ConsumeBool();"), "return true;");
-        assert_eq!(
-            t("f(a->b.ConsumeIntegralInRange<int>(0, 9), s.p.ConsumeBool());"),
-            "f(static_cast<int>(9), true);"
-        );
+        assert_eq!(t("f(a->b.ConsumeIntegralInRange<int>(0, 9), s.p.ConsumeBool());"), "f(static_cast<int>(9), true);");
     }
 
     #[test]
@@ -1158,10 +1157,7 @@ mod tests {
             t("x = fdp.ConsumeIntegralInRange<int>(0, // low, \")\"\n  9 // it's high, )\n);"),
             "x = static_cast<int>(9);"
         );
-        assert_eq!(
-            t("LIMITED_WHILE(x.ConsumeBool() /* a, b */, 10) {}"),
-            "LIMITED_WHILE(true /* a, b */, 10) {}"
-        );
+        assert_eq!(t("LIMITED_WHILE(x.ConsumeBool() /* a, b */, 10) {}"), "LIMITED_WHILE(true /* a, b */, 10) {}");
     }
 
     #[test]

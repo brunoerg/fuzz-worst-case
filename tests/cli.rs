@@ -32,11 +32,7 @@ impl Drop for TempDir {
 }
 
 fn run(dir: &TempDir, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_fuzz-worst-case"))
-        .args(args)
-        .current_dir(&dir.0)
-        .output()
-        .unwrap()
+    Command::new(env!("CARGO_BIN_EXE_fuzz-worst-case")).args(args).current_dir(&dir.0).output().unwrap()
 }
 
 fn stderr(out: &Output) -> String {
@@ -103,11 +99,7 @@ fn skipped_calls_are_reported_on_stderr() {
     dir.file("h.cpp", "int a;\nbool b = get().ConsumeBool();\n");
     let out = run(&dir, &["h.cpp"]);
     assert!(out.status.success());
-    assert!(
-        stderr(&out).contains("h.cpp:2: warning: ConsumeBool left unchanged: receiver"),
-        "{}",
-        stderr(&out)
-    );
+    assert!(stderr(&out).contains("h.cpp:2: warning: ConsumeBool left unchanged: receiver"), "{}", stderr(&out));
 }
 
 #[test]
