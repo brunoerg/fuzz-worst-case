@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 
 using namespace fuzz_worst_case;
@@ -28,8 +29,8 @@ constexpr const char* USAGE{
     "  -s <SEED>     input to read for the calls that are not pinned (default: empty)\n"
     "  -m <MAX_LEN>  give up if the input gets larger than this (default: 1048576)\n"
     "  -n            do not run the harness again to check the two inputs\n"
-    "  -S            search for values that make the original harness slow, instead of\n"
-    "                using the pinned values and the seed\n"
+    "  -S            search for values that make the original harness slow, starting from\n"
+    "                the seeds as they are and from the pinned values\n"
     "\n"
     "Search options:\n"
     "  -s <SEED>          may be repeated, each seed is a starting point\n"
@@ -82,6 +83,9 @@ void Record(const Bytes& seed)
     s.seed_front = s.seed_back = 0;
     s.input_left_last = s.remaining_used = false;
     s.decisions.clear();
+    s.pattern_uses.clear();
+    s.cycle.reset();
+    s.pinned_changed = false;
     s.inexact = false;
     s.warnings = 0;
     Run(Mode::RECORD, seed);
@@ -162,42 +166,75 @@ public:
     {
         g_state.searching = true;
         std::vector<Candidate> starts;
-        for (size_t i{0}; i < seeds.size() && (i == 0 || !Exhausted()); ++i) starts.push_back(Start(seeds[i], names[i]));
-        // The most promising ones first, in case the time runs out.
-        std::stable_sort(starts.begin(), starts.end(), [](const auto& a, const auto& b) { return a.cost > b.cost; });
-        m_best = starts.front();
+        const auto by_cost{[](const Candidate& a, const Candidate& b) { return a.cost > b.cost; }};
+        const auto start{[&](const Bytes& seed, Follow follow) {
+            if (starts.empty() || !Exhausted()) starts.push_back(Start(seed, names[&seed - seeds.data()], follow));
+        }};
+        // The seeds as they are come first: nothing else is known to be slow.
+        // An empty one has nothing to follow.
+        for (const Bytes& seed : seeds) {
+            if (!seed.empty()) start(seed, Follow::SEED);
+        }
+        std::stable_sort(starts.begin(), starts.end(), by_cost);
+        std::vector<const Bytes*> to_repeat;
+        for (const Candidate& candidate : starts) to_repeat.push_back(candidate.seed);
+        for (const Bytes& seed : seeds) start(seed, Follow::UNPINNED);
+        // These can take much longer than the seed, so the most promising ones
+        // first, in case the time runs out.
+        for (const Bytes* seed : to_repeat) start(*seed, Follow::REPEAT);
+        std::stable_sort(starts.begin(), starts.end(), by_cost);
+        Compare(starts);
+        std::stable_sort(starts.begin(), starts.end(), by_cost);
+        if (starts.front().cost > 0) {
+            m_best = starts.front();
+        } else {
+            // Without any exact input, go on from the default plan.
+            const auto it{std::find_if(starts.begin(), starts.end(),
+                                       [](const auto& c) { return c.plan.follow == Follow::UNPINNED; })};
+            m_best = it != starts.end() ? *it : Candidate{&seeds.front()};
+        }
         const double baseline{m_best.cost};
 
-        for (const Candidate& start : starts) Fill(*start.seed);
+        std::vector<const Bytes*> filled;
+        for (const Candidate& candidate : starts) {
+            if (std::count(filled.begin(), filled.end(), candidate.seed) > 0) continue;
+            filled.push_back(candidate.seed);
+            Fill(*candidate.seed);
+        }
+        TryPatterns();
         for (uint64_t pass{0}; pass < m_limits.passes && !Exhausted(); ++pass) {
             if (!Descend()) break;
         }
 
         g_state.searching = false;
-        const double elapsed{std::chrono::duration<double>(Clock::now() - m_start).count()};
         std::fprintf(stderr, "search: %llu runs in %.1f s, best cost %.3f ms, baseline cost %.3f ms\n",
-                     static_cast<unsigned long long>(m_runs), elapsed, m_best.cost * 1e3, baseline * 1e3);
+                     static_cast<unsigned long long>(m_runs), Elapsed(), m_best.cost * 1e3, baseline * 1e3);
         return std::move(m_best);
     }
 
 private:
     /// How much slower a candidate has to be, so that it is not just noise.
     static constexpr double MIN_GAIN{1.02};
+    /// How much of the budget may be used up after Fill() and TryPatterns().
+    static constexpr double FILL_END{0.4};
+    static constexpr double PATTERNS_END{0.5};
 
     const Limits m_limits;
     const Clock::time_point m_start{Clock::now()};
     uint64_t m_runs{0};
     unsigned m_attempts{0};
+    double m_refresh_seconds{0}; //!< spent on measuring the best plan again
     uint64_t m_largest_range{0}; //!< of the decisions with few values seen so far
     Candidate m_best;
+
+    double Elapsed() const { return std::chrono::duration<double>(Clock::now() - m_start).count(); }
 
     /// Whether that fraction of the budget is used up. A candidate takes at
     /// least two runs.
     bool Exhausted(double fraction = 1) const
     {
-        const double elapsed{std::chrono::duration<double>(Clock::now() - m_start).count()};
         return static_cast<double>(m_runs + 2) > static_cast<double>(m_limits.trials) * fraction ||
-               elapsed >= static_cast<double>(m_limits.seconds) * fraction;
+               Elapsed() >= static_cast<double>(m_limits.seconds) * fraction;
     }
 
     /// Run the harness, and return the time unless the run failed.
@@ -232,13 +269,15 @@ private:
         return best;
     }
 
-    /// The cost is 0 if there is no exact input.
+    /// The cost is 0 if there is no exact input, or no budget to find out.
     Candidate Evaluate(const Bytes& seed, Plan plan)
     {
         plan.max_choices = m_limits.max_choices;
         Candidate result{&seed, std::move(plan)};
+        if (m_runs > 0 && Exhausted()) return result;
         g_state.plan = &result.plan;
-        const bool recorded{TryRun(Mode::RECORD, seed) && g_state.provider_seen};
+        // An inexact one would only fail the check at the end.
+        const bool recorded{TryRun(Mode::RECORD, seed) && g_state.provider_seen && !g_state.inexact};
         g_state.plan = nullptr;
         for (const Decision& decision : g_state.decisions) {
             if (decision.range < m_limits.max_choices) m_largest_range = std::max(m_largest_range, decision.range);
@@ -250,22 +289,39 @@ private:
         return result;
     }
 
-    Candidate Start(const Bytes& seed, const std::string& name)
+    Candidate Start(const Bytes& seed, const std::string& name, Follow follow)
     {
-        Candidate start{Evaluate(seed, {})};
+        Plan plan;
+        plan.follow = follow;
+        Candidate start{Evaluate(seed, std::move(plan))};
         // From now on. A slow harness has to get through its first run.
         g_state.deadline = m_start + std::chrono::seconds{m_limits.seconds};
-        std::fprintf(stderr, "seed %s: ", name.c_str());
+        const char* how{follow == Follow::SEED ? " as it is" : follow == Follow::REPEAT ? " repeated" : ""};
         if (start.cost > 0) {
-            std::fprintf(stderr, "recorded %.3f ms", start.cost * 1e3);
+            std::fprintf(stderr, "seed %s%s: recorded %.3f ms\n", name.c_str(), how, start.cost * 1e3);
         } else {
-            std::fprintf(stderr, "no exact input");
+            std::fprintf(stderr, "seed %s%s: no exact input\n", name.c_str(), how);
         }
-        // For comparison only, the seed itself is never the result.
-        const auto original{Exhausted() ? std::nullopt : Measure(Mode::OFF, seed)};
-        if (original) std::fprintf(stderr, ", the seed itself %.3f ms", *original * 1e3);
-        std::fprintf(stderr, "\n");
         return start;
+    }
+
+    /// Measure the slowest ones again in turns if they are close, and keep the
+    /// lowest cost of each. Otherwise noise would decide between them.
+    void Compare(std::vector<Candidate>& sorted)
+    {
+        constexpr int ROUNDS{3};
+        constexpr size_t MAX_CANDIDATES{5};
+        constexpr double CLOSE{0.9};
+        const double slowest{sorted.front().cost};
+        size_t count{0};
+        while (count < std::min(sorted.size(), MAX_CANDIDATES) && sorted[count].cost > slowest * CLOSE) ++count;
+        if (count < 2) return;
+        for (int round{0}; round < ROUNDS; ++round) {
+            for (size_t i{0}; i < count && !Exhausted(FILL_END); ++i) {
+                const double cost{Evaluate(*sorted[i].seed, sorted[i].plan).cost};
+                if (cost > 0) sorted[i].cost = std::min(sorted[i].cost, cost);
+            }
+        }
     }
 
     /// Evaluate the plan, and make it the best one if it is slower.
@@ -278,7 +334,13 @@ private:
     {
         constexpr int ROUNDS{3};
         constexpr unsigned REFRESH_INTERVAL{4};
-        if (m_attempts++ % REFRESH_INTERVAL == 0) Refresh();
+        constexpr double MAX_REFRESH_TIME{0.1};
+        // Less often if the best plan is much slower than the others.
+        if (m_attempts++ % REFRESH_INTERVAL == 0 && m_refresh_seconds <= Elapsed() * MAX_REFRESH_TIME) {
+            const double before{Elapsed()};
+            Refresh();
+            m_refresh_seconds += Elapsed() - before;
+        }
 
         Candidate candidate{Evaluate(seed, std::move(plan))};
         double best_now{std::numeric_limits<double>::max()};
@@ -303,13 +365,47 @@ private:
     }
 
     /// Give all decisions that have few values the same one. This helps if
-    /// changing a single one does nothing. Leaves half of the budget.
+    /// changing a single one does nothing.
     void Fill(const Bytes& seed)
     {
-        for (uint64_t offset{0}; offset <= m_largest_range && !Exhausted(0.5); ++offset) {
+        for (uint64_t offset{0}; offset <= m_largest_range && !Exhausted(FILL_END); ++offset) {
             Plan plan;
             plan.fill = offset;
             Attempt(seed, std::move(plan));
+        }
+    }
+
+    /// Change all decisions with the same range together, which often are one
+    /// call in a loop: to one value, or to two in turns. If that helps, make the
+    /// pattern longer.
+    void TryPatterns()
+    {
+        constexpr uint64_t MAX_RANGE_FOR_PAIRS{15};
+        constexpr size_t MAX_LENGTH{4};
+        std::map<uint64_t, size_t> ranges; // the smallest first, they have the fewest patterns
+        for (const Decision& decision : m_best.decisions) {
+            if (decision.range > 0 && decision.range < m_limits.max_choices) ++ranges[decision.range];
+        }
+        for (const auto& entry : ranges) {
+            const uint64_t range{entry.first};
+            if (entry.second < 2) continue;
+            std::vector<uint64_t> best;
+            const auto attempt{[&](const std::vector<uint64_t>& pattern) {
+                if (Exhausted(PATTERNS_END)) return;
+                Plan plan{m_best.plan};
+                plan.patterns[range] = pattern;
+                if (Attempt(*m_best.seed, std::move(plan))) best = pattern;
+            }};
+            for (uint64_t a{0}; a <= range && !Exhausted(PATTERNS_END); ++a) attempt({a});
+            for (uint64_t a{0}; a < range && range <= MAX_RANGE_FOR_PAIRS; ++a) {
+                for (uint64_t b{a + 1}; b <= range; ++b) attempt({a, b});
+            }
+            for (size_t length{0}; best.size() > length && best.size() < MAX_LENGTH;) {
+                length = best.size();
+                std::vector<uint64_t> longer{best};
+                longer.push_back(0);
+                for (; longer.back() <= range && !Exhausted(PATTERNS_END); ++longer.back()) attempt(longer);
+            }
         }
     }
 
@@ -340,13 +436,6 @@ private:
         return improved;
     }
 };
-
-/// Whether the plan changed a value that the rewritten harness has pinned.
-bool PinnedValueChanged()
-{
-    return std::any_of(g_state.decisions.begin(), g_state.decisions.end(),
-                       [](const Decision& d) { return d.pinned && d.offset != d.range; });
-}
 
 bool ParseNumber(const char* text, uint64_t& number)
 {
@@ -458,9 +547,9 @@ int main(int argc, char** argv)
 
     const auto [original, rewritten]{MakeInputs(*seed)};
     if (!Write(output, original) || !Write(output + ".rewritten", rewritten)) return EXIT_NOTHING_WRITTEN;
-    const bool rewritten_follows{!PinnedValueChanged()};
+    const bool rewritten_follows{!g_state.pinned_changed};
     if (!rewritten_follows) {
-        std::fprintf(stderr, "note: the search changed pinned values, which the rewritten harness does not follow.\n"
+        std::fprintf(stderr, "note: the input does not have all pinned values, which the rewritten harness does not follow.\n"
                              "  Use only %s, with the original harness. %s.rewritten is not checked.\n",
                      output.c_str(), output.c_str());
     }

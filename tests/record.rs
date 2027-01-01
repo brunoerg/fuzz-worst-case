@@ -220,10 +220,11 @@ fn search_finds_expensive_selectors() {
 fn search_stops_after_the_given_trials() {
     let Some(harness) = Harness::build("selector") else { return };
     fs::write(harness.0.join("seed"), b"abc").unwrap();
-    for trials in [2, 50] {
+    for trials in [1, 2, 3, 7, 50, 51, 200, 1000] {
         let out = harness.record(&["-S", "--trials", &trials.to_string(), "-s", "seed", "-s", "original"]);
         assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-        assert!(runs(&out) <= trials, "{}", stderr(&out));
+        // A single run is not enough to measure anything.
+        assert!(runs(&out) <= trials.max(2), "{}", stderr(&out));
     }
     // Without -S, the option would have no effect.
     assert_eq!(harness.record(&["--trials", "50"]).status.code(), Some(1));
@@ -242,4 +243,70 @@ fn search_goes_on_after_failed_runs() {
     let out = harness.record(&["-S"]);
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     assert!(stderr(&out).contains("input for the original harness is not exact"), "{}", stderr(&out));
+}
+
+/// Without time for more than one candidate, the search returns the seed.
+#[test]
+fn search_reproduces_the_seed() {
+    let noise: Vec<u8> = (0..600u32).map(|i| (i * i / 7 + i * 13 + 5) as u8).collect();
+    for name in ["values", "control_flow", "remaining_loop", "no_exact_input", "two_providers", "selector", "rounding"]
+    {
+        let Some(harness) = Harness::build(name) else { return };
+        // The seed ends in all kinds of calls, or not at all.
+        let mut seeds: Vec<&[u8]> = (1..75).map(|size| &noise[..size]).collect();
+        seeds.extend([&noise[..], b"\\", b"ab\\", b"a\\\\"]);
+        for seed in seeds {
+            fs::write(harness.0.join("seed"), seed).unwrap();
+            let out = harness.record(&["-S", "--trials", "2", "-s", "seed"]);
+            assert_eq!(out.status.code(), Some(0), "{name} {seed:?}: {}", stderr(&out));
+            assert!(stderr(&out).contains("checked: "), "{name} {seed:?}: {}", stderr(&out));
+            assert_eq!(harness.run("original", "input"), harness.run("original", "seed"), "{name} {seed:?}");
+        }
+    }
+}
+
+/// The input for tests/harness/sequence.cpp that makes this many rounds of work.
+fn sequence(rounds: usize) -> Vec<u8> {
+    let key = 41u32;
+    let mut bytes = key.to_be_bytes().to_vec();
+    for _ in 0..rounds {
+        for (state, operation) in [2, 5, 1, 6].into_iter().enumerate() {
+            bytes.push(operation);
+            bytes.extend((key as u16 + state as u16).to_be_bytes());
+        }
+    }
+    // The harness reads them from the end.
+    bytes.reverse();
+    bytes
+}
+
+#[test]
+fn search_keeps_and_repeats_the_work_of_a_seed() {
+    let Some(harness) = Harness::build("sequence") else { return };
+    fs::write(harness.0.join("bad"), b"abc").unwrap();
+    fs::write(harness.0.join("good"), sequence(5)).unwrap();
+    assert_eq!(harness.run("original", "good"), "rounds 20 work 5\n");
+
+    let out = harness.record(&["-S", "--trials", "300", "-s", "bad", "-s", "good"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stderr(&out).contains("checked: the input reproduces"), "{}", stderr(&out));
+    let printed = harness.run("original", "input");
+    let work: u32 = printed.trim().rsplit(' ').next().unwrap().parse().unwrap();
+    // The limit of the loop allows 50. That is ten times the work of the seed,
+    // so noise cannot hide it, but it might make up for a round or two.
+    assert!((40..=50).contains(&work), "{printed}{}", stderr(&out));
+}
+
+#[test]
+fn search_rejects_inexact_recordings() {
+    let Some(harness) = Harness::build("rounding") else { return };
+    // No seed to follow, so every candidate has the pinned value.
+    let out = harness.record(&["-S", "--trials", "100"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("best cost 0.000 ms"), "{}", stderr(&out));
+
+    fs::write(harness.0.join("seed"), b"abcdefghijkl").unwrap();
+    let out = harness.record(&["-S", "--trials", "500", "-s", "seed"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stderr(&out).contains("seed seed: no exact input"), "{}", stderr(&out));
 }
