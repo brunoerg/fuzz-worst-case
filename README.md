@@ -218,16 +218,29 @@ values, and keeps those that make the **original** harness slower:
 Every integer, `bool`, enum and array pick that is read from the whole input is a
 decision, whether it is pinned or not. The search
 
-1. records each seed as without `-S`. The slowest of these is the baseline. It
-   also prints how long the original harness takes on the seed itself;
+1. records up to three runs for each seed, and prints how long each takes:
+   - `as it is`: all calls read the seed, also the pinned ones. This is the run of
+     the original harness on the seed, and ends with it;
+   - without a suffix: the pinned values, as without `-S`;
+   - `repeated`: like the first, but the input does not end with the seed. After
+     that, scalar calls go through the values from the seed again and again, so
+     that loops continue up to their limits. Byte strings are zeros or empty.
+
+   The slowest one is the baseline. The empty seed has only the second one;
 2. gives all decisions with few values the same one: all the first, all the
-   second, and so on. This uses at most half of the budget;
-3. starts from the slowest run so far, and changes one decision after the other.
-   It tries every value, or, if there are more than `K`, the smallest and largest
-   two and the middle.
+   second, and so on;
+3. starts from the slowest run so far, and changes all decisions with the same
+   number of values together, if there are few values. Such decisions are often
+   one call in a loop. It tries each value, two values in turns if there are at
+   most 16, and longer patterns, up to four values, if that helped. Steps 2 and 3
+   end when half of the budget is used up;
+4. changes one decision after the other. It tries every value, or, if there are
+   more than `K`, the smallest and largest two and the middle. In a `repeated` run,
+   a change to a decision from the seed also changes its repetitions.
 
 A candidate counts only if the original harness makes exactly the recorded calls
-on its input, and it stays within `-m`. Its cost is the CPU time of that run on
+on its input, it stays within `-m`, and recording it gave no warning that the
+input is not exact. Its cost is the CPU time of that run on
 the main thread, the shortest of several if it is short. It has to be 2% above
 that of the best one, also when both are measured again in turns, since the
 speed of the machine can change during the search. At the end, the best run is
@@ -238,12 +251,18 @@ Limits:
 
 - Only scalars are searched. Byte strings, and so everything that is deserialized
   from them, come from the seed. Zero bytes are often invalid, and the harness may
-  then stop early. **Pass corpus inputs as seeds**, such as the slowest ones.
+  then stop early. **Pass corpus inputs as seeds**, such as the slowest ones. The
+  result is then at least about as slow as they are, unless a seed is over `-m` or
+  the budget runs out before it was tried.
 - The result is a local optimum. A change that helps only together with another one
-  is not found, unless both have the same value in step 2.
-- The result can be faster than a seed is by itself, because the search starts with
-  the pinned values instead of those that the seed has for these calls. Then the
-  seed is the better input. Compare the best cost with the printed times.
+  is not found, unless steps 2 or 3 happen to make both.
+- A slow seed takes a large part of the budget for each run, so there are fewer
+  attempts to improve on it. The best cost may then stay at the baseline.
+- A `repeated` run that gets over `-m`, or does not end in time, is not used. A loop
+  without a limit never ends if the seed has no value that ends it.
+- If a pinned floating point value cannot be reached because of
+  [rounding](#limits), all runs with pinned values are rejected. Only seeds, which
+  are followed instead, can then give a result.
 - Decisions are numbered in the order of the calls. If a value changes the control
   flow, the later numbers belong to other calls. Candidates are always measured as
   a whole, so the result is right, but values found before may be lost.
@@ -254,7 +273,7 @@ Limits:
   written. Compare the result with the slowest corpus inputs in separate processes,
   with [`scripts/compare.sh`](#timing).
 - **The rewritten harness does not follow the searched values.** It has the largest
-  ones compiled in. If the search changed a pinned call, a note says so, and
+  ones compiled in. If a pinned call got another value, a note says so, and
   `<FILE>.rewritten` is written but not checked. Then use only `<FILE>`, with the
   original harness.
 
