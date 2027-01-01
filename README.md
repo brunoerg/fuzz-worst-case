@@ -28,7 +28,7 @@ Options:
 
 | Flag | Meaning |
 |---|---|
-| `-o, --output <FILE>` | write rewritten harness to `FILE` |
+| `-o, --output <FILE>` | write rewritten harness to `FILE`; refuses if that is the input file |
 | `-i, --in-place` | overwrite the harness, saving the original as `<FILE>.bak`; refuses if that backup already exists |
 | `-q, --quiet` | suppress the change report on stderr |
 | `-h, --help` | usage |

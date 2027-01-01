@@ -67,3 +67,32 @@ fn in_place_refuses_to_overwrite_a_backup() {
     assert_eq!(read(&input), SRC);
     assert_eq!(read(&backup), "precious\n");
 }
+
+#[test]
+fn output_writes_another_file() {
+    let dir = TempDir::new("output");
+    let input = dir.file("h.cpp", SRC);
+    let output = dir.file("out.cpp", "old\n");
+    assert!(run(&dir, &["h.cpp", "-o", "out.cpp"]).status.success());
+    assert_eq!(read(&input), SRC);
+    assert_eq!(read(&output), REWRITTEN);
+}
+
+#[test]
+fn output_refuses_the_input_file() {
+    let dir = TempDir::new("same-file");
+    let input = dir.file("h.cpp", SRC);
+    let mut outputs = vec!["h.cpp", "./h.cpp", input.to_str().unwrap()];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("h.cpp", dir.0.join("symlink.cpp")).unwrap();
+        fs::hard_link(&input, dir.0.join("hardlink.cpp")).unwrap();
+        outputs.extend(["symlink.cpp", "hardlink.cpp"]);
+    }
+    for output in outputs {
+        let out = run(&dir, &["h.cpp", "-o", output]);
+        assert!(!out.status.success(), "{output}");
+        assert!(stderr(&out).contains("same file as the input"), "{}", stderr(&out));
+        assert_eq!(read(&input), SRC, "{output}");
+    }
+}

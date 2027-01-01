@@ -47,7 +47,7 @@ USAGE:\n\
     fuzz-worst-case [OPTIONS] <HARNESS.cpp>\n\
 \n\
 OPTIONS:\n\
-    -o, --output <FILE>   Write the rewritten harness to FILE\n\
+    -o, --output <FILE>   Write the rewritten harness to FILE (not the input)\n\
     -i, --in-place        Overwrite the harness in place (creates <FILE>.bak,\n\
                           which must not exist yet)\n\
     -q, --quiet           Do not print the change report to stderr\n\
@@ -565,10 +565,31 @@ fn write_backup(path: &str, contents: &str) -> Result<(), String> {
         .map_err(|e| format!("cannot write backup {path}: {e}"))
 }
 
+/// Do both paths name the same existing file, possibly through a link?
+fn is_same_file(a: &str, b: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return a.dev() == b.dev() && a.ino() == b.ino();
+        }
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 fn run() -> Result<(), String> {
     let args = parse_args()?;
     let src = std::fs::read_to_string(&args.input)
         .map_err(|e| format!("cannot read {}: {e}", args.input))?;
+
+    if let Some(o) = &args.output {
+        if is_same_file(&args.input, o) {
+            return Err(format!("output {o} is the same file as the input; use --in-place to overwrite it"));
+        }
+    }
 
     let (out, reps) = transform(&src);
 
