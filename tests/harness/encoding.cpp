@@ -69,8 +69,37 @@ static void CheckFullRange(const char* name)
     CheckRange<T>(name, std::numeric_limits<T>::min(), std::numeric_limits<T>::max());
 }
 
+/// What calls return after the end of a seed that is repeated.
+static void CheckRepeat()
+{
+    const auto check{[](const char* name, std::vector<uint8_t> seed, std::vector<int> want) {
+        Plan plan;
+        plan.follow = Follow::REPEAT;
+        plan.offsets[7] = 9;
+        g_state = State{};
+        g_state.mode = Mode::RECORD;
+        g_state.data = seed.data();
+        g_state.size = seed.size();
+        g_state.plan = &plan;
+        FuzzedDataProvider fdp(seed.data(), seed.size());
+        // One call before a loop, and two in it.
+        std::vector<int> got{fdp.ConsumeIntegralInRange<int>(0, 99)};
+        for (int i{0}; i < 4 && fdp.PinInputLeft(); ++i) {
+            got.push_back(fdp.PinIntegralInRange<int>(0, 9));
+            got.push_back(fdp.ConsumeIntegralInRange<int>(0, 19));
+        }
+        if (got == want) return;
+        std::printf("%s: wrong values\n", name);
+        ++g_errors;
+    }};
+    // The seed is read from its end. The planned value does not shift the others.
+    check("repeat", {14, 4, 13, 3, 50}, {50, 3, 13, 4, 14, 3, 13, 9, 14});
+    check("repeat nothing", {}, {0, 9, 0, 9, 0, 9, 0, 9, 0});
+}
+
 int main()
 {
+    CheckRepeat();
     CheckFullRange<int8_t>("int8_t");
     CheckFullRange<uint8_t>("uint8_t");
     CheckFullRange<int16_t>("int16_t");

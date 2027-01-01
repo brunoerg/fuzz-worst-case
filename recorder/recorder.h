@@ -25,18 +25,21 @@
 #endif
 #undef FuzzedDataProvider
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <optional>
+#include <utility>
 
 namespace fuzz_worst_case {
 
 enum class Mode {
     /// Behave like the real provider.
     OFF,
-    /// Return pinned values for Pin*() and read the seed for everything else.
+    /// Return pinned values for Pin*() and read the seed for everything else,
+    /// unless there is a plan that says otherwise.
     RECORD,
     /// Behave like the real provider, and check that every call returns what
     /// was recorded.
@@ -64,17 +67,41 @@ struct Decision {
     bool pinned;
 };
 
-/// Values to force while recording. Calls that it says nothing about return
-/// what they do without a plan.
+/// What the calls that a plan says nothing about return while recording.
+enum class Follow {
+    /// The same as without a plan: pinned calls their pinned value, and others
+    /// what the seed says, as if the pinned calls read nothing from it.
+    UNPINNED,
+    /// All calls read the seed like the original harness does, and get nothing
+    /// after its end. This is the run of the original harness on the seed.
+    SEED,
+    /// The same, but input never runs out: after the end of the seed, scalar
+    /// calls go through the decisions made so far again and again.
+    REPEAT,
+};
+
+/// Values to force while recording.
 struct Plan {
+    Follow follow{Follow::UNPINNED};
     /// By the index of the decision, in the order of the calls. An earlier
     /// value can change which call has an index, so one that is out of range
     /// for the call is ignored.
     std::map<size_t, uint64_t> offsets;
+    /// For the other decisions with this range: the first one gets the first
+    /// value, and so on, starting again after the last one.
+    std::map<uint64_t, std::vector<uint64_t>> patterns;
     /// For every other decision with at most `max_choices` values, if it has
     /// this one.
     std::optional<uint64_t> fill;
     uint64_t max_choices{256};
+};
+
+/// The decisions made before the end of the seed, for Follow::REPEAT.
+struct Cycle {
+    std::vector<Decision> decisions; //!< those that have a choice
+    /// Where the calls with this range, pinned or not, are in `decisions`.
+    std::map<std::pair<uint64_t, bool>, std::vector<size_t>> positions;
+    size_t next{0};
 };
 
 struct State {
@@ -97,6 +124,9 @@ struct State {
     bool remaining_used{false};       //!< remaining_bytes() was called
     const Plan* plan{nullptr};        //!< values to force, if any
     std::vector<Decision> decisions;  //!< only filled if there is a plan
+    std::map<uint64_t, size_t> pattern_uses; //!< by range, how many decisions had one
+    std::optional<Cycle> cycle;       //!< set at the end of the seed
+    bool pinned_changed{false};       //!< a pinned call did not return its pinned value
 
     // The current replay.
     size_t next_event{0};
@@ -191,15 +221,51 @@ inline void Log(const Event& event, bool compare_value = true)
     ++s.next_event;
 }
 
+inline Follow Following() { return g_state.plan ? g_state.plan->follow : Follow::UNPINNED; }
+
 /// The offset that the plan has for the next decision, if any.
 inline std::optional<uint64_t> PlannedOffset(uint64_t range)
 {
-    const State& s{g_state};
+    State& s{g_state};
     if (!s.plan) return std::nullopt;
+    std::optional<uint64_t> result;
+    if (s.plan->fill && range < s.plan->max_choices && *s.plan->fill <= range) result = s.plan->fill;
+    if (const auto it{s.plan->patterns.find(range)}; it != s.plan->patterns.end() && !it->second.empty()) {
+        // Counted even if there is an offset, which then changes one call only.
+        const uint64_t offset{it->second[s.pattern_uses[range]++ % it->second.size()]};
+        if (offset <= range) result = offset;
+    }
     const auto it{s.plan->offsets.find(s.decisions.size())};
-    if (it != s.plan->offsets.end() && it->second <= range) return it->second;
-    if (s.plan->fill && range < s.plan->max_choices && *s.plan->fill <= range) return s.plan->fill;
-    return std::nullopt;
+    if (it != s.plan->offsets.end() && it->second <= range) result = it->second;
+    return result;
+}
+
+/// The offset for a decision after the end of the seed: that of the next
+/// earlier decision which looks like the same call. Skipping the others keeps
+/// calls before a loop, or in another branch of it, from shifting the values.
+/// There is none if the seed made no decisions.
+inline std::optional<uint64_t> RepeatedOffset(uint64_t range, bool pinned)
+{
+    State& s{g_state};
+    if (!s.cycle) {
+        s.cycle.emplace();
+        for (const Decision& decision : s.decisions) {
+            if (decision.range == 0) continue;
+            s.cycle->positions[{decision.range, decision.pinned}].push_back(s.cycle->decisions.size());
+            s.cycle->decisions.push_back(decision);
+        }
+    }
+    Cycle& cycle{*s.cycle};
+    if (cycle.decisions.empty()) return std::nullopt;
+    size_t position{cycle.next};
+    if (const auto it{cycle.positions.find({range, pinned})}; it != cycle.positions.end()) {
+        const auto next{std::lower_bound(it->second.begin(), it->second.end(), position)};
+        position = next != it->second.end() ? *next : it->second.front();
+    }
+    cycle.next = (position + 1) % cycle.decisions.size();
+    const uint64_t offset{cycle.decisions[position].offset};
+    // The range may depend on the state of the harness, and be a new one.
+    return offset <= range ? offset : offset % (range + 1);
 }
 
 inline void AddDecision(const Decision& decision)
@@ -448,13 +514,15 @@ public:
     }
 
     /// Stands for a `remaining_bytes() > 0` that the rewriter replaces by true.
+    /// When following just the seed, it ends with that.
     bool PinInputLeft()
     {
         auto& s{fuzz_worst_case::g_state};
         bool result{Input().remaining_bytes() > 0};
         if (Recording()) {
-            s.input_left_last = true;
-            result = true;
+            if (fuzz_worst_case::Following() != fuzz_worst_case::Follow::SEED) result = true;
+            s.input_left_last = result;
+            s.pinned_changed |= !result;
         } else if (s.mode == Mode::REPLAY_REWRITTEN) {
             result = true;
         } else if (s.mode == Mode::RECORD) {
@@ -479,6 +547,11 @@ private:
 
     static void NotMain()
     {
+        if (fuzz_worst_case::Following() != fuzz_worst_case::Follow::UNPINNED) {
+            // That is what the original harness does, and so what is wanted.
+            fuzz_worst_case::g_state.pinned_changed = true;
+            return;
+        }
         fuzz_worst_case::WarnInexact("pinned, but on a FuzzedDataProvider that is not the first one over the whole "
                                      "input; not recorded, it returns what its own data says");
     }
@@ -529,13 +602,16 @@ private:
         CheckSize();
     }
 
+    /// Whether the input ends with the seed, so that nothing may be added.
+    static bool EndsWithSeed() { return fuzz_worst_case::Following() == fuzz_worst_case::Follow::SEED; }
+
     /// Take bytes from the start of the seed, continuing with zeros after its
     /// end. A size over the limit means "all there is", so that adds no zeros.
     std::vector<uint8_t> TakeFront(size_t num_bytes)
     {
         const auto& s{fuzz_worst_case::g_state};
         const size_t from_seed{std::min(num_bytes, m_real.remaining_bytes())};
-        const bool fill{num_bytes <= s.max_len};
+        const bool fill{num_bytes <= s.max_len && !EndsWithSeed()};
         std::vector<uint8_t> chunk;
         chunk.reserve(fill ? num_bytes : from_seed);
         while (chunk.size() < from_seed) chunk.push_back(SeedFront());
@@ -552,11 +628,12 @@ private:
         std::vector<uint8_t> chunk;
         for (size_t length{0}; length < max_length; ++length) {
             if (m_real.remaining_bytes() == 0) {
-                chunk.insert(chunk.end(), {'\\', 0});
+                if (!EndsWithSeed()) chunk.insert(chunk.end(), {'\\', 0});
                 break;
             }
             chunk.push_back(SeedFront());
             if (chunk.back() == '\\') {
+                if (EndsWithSeed() && m_real.remaining_bytes() == 0) break;
                 // At the very end of the input, a single backslash is enough.
                 chunk.push_back(m_real.remaining_bytes() > 0 ? SeedFront() : uint8_t{'\\'});
                 if (chunk.back() != '\\') break;
@@ -600,7 +677,8 @@ private:
     /// The bytes of the seed for a call that takes `width` from the end.
     std::vector<uint8_t> TakeBack(size_t width)
     {
-        std::vector<uint8_t> bytes(width); // zeros after the end of the seed
+        // Zeros after the end of the seed.
+        std::vector<uint8_t> bytes(EndsWithSeed() ? std::min(width, m_real.remaining_bytes()) : width);
         for (uint8_t& byte : bytes) {
             if (m_real.remaining_bytes() == 0) break;
             byte = m_real.ConsumeIntegral<uint8_t>();
@@ -623,13 +701,36 @@ private:
     template <typename T, typename F>
     T Choose(const char* name, T min, uint64_t range, F consume)
     {
-        if (!Recording()) return Scalar(name, consume);
+        return Recording() ? Decide(name, min, range, /*pinned=*/false, consume) : Scalar(name, consume);
+    }
+
+    /// Record such a call. If it is pinned, its pinned value is the last one.
+    template <typename T, typename F>
+    T Decide(const char* name, T min, uint64_t range, bool pinned, F consume)
+    {
+        using fuzz_worst_case::Follow;
+        const Follow follow{fuzz_worst_case::Following()};
+        const size_t width{Width(consume)};
+        const bool in_seed{m_real.remaining_bytes() >= width};
+        const bool from_seed{!pinned || follow != Follow::UNPINNED};
         // A planned value replaces that of the seed, but still uses up its
         // bytes. Otherwise all later calls would read other ones.
-        std::vector<uint8_t> bytes{TakeBack(Width(consume))};
-        if (const auto planned{fuzz_worst_case::PlannedOffset(range)}) bytes = Encode(range, *planned);
-        const T result{AddBack(bytes, /*pinned=*/false, consume)};
-        fuzz_worst_case::AddDecision({range, Range(min, result), /*pinned=*/false});
+        std::vector<uint8_t> bytes{from_seed ? TakeBack(width) : Encode(range, range)};
+        // Without all of its bytes, the call cannot return any other value.
+        const bool has_choice{in_seed || follow != Follow::SEED};
+        if (has_choice) {
+            std::optional<uint64_t> offset{fuzz_worst_case::PlannedOffset(range)};
+            if (!in_seed && follow == Follow::REPEAT) {
+                // Also if it is not used, so that the next calls get the same.
+                const auto repeated{fuzz_worst_case::RepeatedOffset(range, pinned)};
+                if (!offset) offset = repeated.value_or(pinned ? range : 0);
+            }
+            if (offset) bytes = Encode(range, *offset);
+        }
+        const T result{AddBack(bytes, pinned, consume)};
+        const uint64_t offset{Range(min, result)};
+        if (has_choice) fuzz_worst_case::AddDecision({range, offset, pinned});
+        fuzz_worst_case::g_state.pinned_changed |= pinned && offset != range;
         fuzz_worst_case::Log({name, fuzz_worst_case::ToBits(result), 0});
         return result;
     }
@@ -663,18 +764,22 @@ private:
     T PinChoice(const char* name, T max, uint64_t range, F consume)
     {
         if (!Recording()) return Pin(name, max, {}, consume);
-        const uint64_t offset{fuzz_worst_case::PlannedOffset(range).value_or(range)};
-        const T result{AddBack(Encode(range, offset), /*pinned=*/true, consume)};
-        fuzz_worst_case::AddDecision({range, offset, /*pinned=*/true});
-        fuzz_worst_case::Log({name, fuzz_worst_case::ToBits(result), 0});
-        return result;
+        const T min{static_cast<T>(static_cast<uint64_t>(max) - range)};
+        return Decide(name, min, range, /*pinned=*/true, consume);
     }
 
     template <typename T, typename F>
     T PinFloat(const char* name, T want, F consume)
     {
+        using fuzz_worst_case::Follow;
         // All ones is probability 1, and true for the bool that may precede it.
-        return Pin(name, want, std::vector<uint8_t>(Width(consume), 0xff), consume);
+        std::vector<uint8_t> bytes(Width(consume), 0xff);
+        if (const Follow follow{fuzz_worst_case::Following()}; Recording() && follow != Follow::UNPINNED) {
+            const bool in_seed{m_real.remaining_bytes() >= bytes.size()};
+            const std::vector<uint8_t> taken{TakeBack(bytes.size())};
+            if (in_seed || follow == Follow::SEED) bytes = taken;
+        }
+        return Pin(name, want, bytes, consume);
     }
 
     /// `bytes` are those to record, in the order of consumption.
@@ -687,7 +792,9 @@ private:
             result = want;
         } else if (Recording()) {
             result = AddBack(bytes, /*pinned=*/true, consume);
-            if (result != want) {
+            if (fuzz_worst_case::Following() != fuzz_worst_case::Follow::UNPINNED) {
+                fuzz_worst_case::g_state.pinned_changed |= result != want;
+            } else if (result != want) {
                 fuzz_worst_case::WarnInexact("rounding keeps the original harness from getting exactly the pinned "
                                              "floating point value; using the value that it gets");
             }
