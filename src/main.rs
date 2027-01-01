@@ -180,7 +180,7 @@ fn skip_string(s: &[u8], start: usize) -> usize {
             _ => i += 1,
         }
     }
-    i
+    s.len() // unterminated; an escape may have stepped past the end
 }
 
 fn skip_char(s: &[u8], start: usize) -> usize {
@@ -192,7 +192,7 @@ fn skip_char(s: &[u8], start: usize) -> usize {
             _ => i += 1,
         }
     }
-    i
+    s.len() // unterminated; an escape may have stepped past the end
 }
 
 fn skip_line_comment(s: &[u8], start: usize) -> usize {
@@ -689,6 +689,18 @@ mod tests {
         let s = "int caf\u{e9} = 1; \u{65e5}\u{672c} // \u{e9}\nauto z = \"\u{e9}\";\u{1f600}";
         assert_eq!(t(s), s);
         assert_eq!(t("\u{e9} = fdp.ConsumeBool();"), "\u{e9} = true;");
+    }
+
+    #[test]
+    fn unterminated_literals_do_not_panic() {
+        for s in ["x = \"abc", "x = \"abc\\", "x = \"", "x = 'a", "x = '\\", "x = '", "f(\"\\", "f('\\"] {
+            assert_eq!(t(s), s);
+            // The same literal inside an argument list.
+            for call in ["fdp.ConsumeIntegralInRange<int>(0, ", "LIMITED_WHILE(a, "] {
+                let s = format!("{call}{s}");
+                assert_eq!(t(&s), s);
+            }
+        }
     }
 
     #[test]
