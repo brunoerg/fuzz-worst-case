@@ -573,6 +573,28 @@ impl<'a> Source<'a> {
         Some(warnings.collect())
     }
 
+    /// Same for the `while`, `do ... while`, `for` or LIMITED_WHILE at token
+    /// `name`.
+    fn loop_warnings(&self, name: usize) -> Option<Vec<(usize, String)>> {
+        let close = self.match_delim(name + 1).filter(|_| self.text(name + 1) == "(")?;
+        let cond = match self.text(name) {
+            "LIMITED_WHILE" => self.limited_while_condition(name).ok()?,
+            "for" => {
+                // Without a `;` it is a range-based loop.
+                let start = self.statement_end(name + 2).filter(|&i| i < close)?;
+                start..self.statement_end(start).filter(|&i| i <= close)? - 1
+            }
+            _ => name + 2..close,
+        };
+        let calls = self.deciding_bools(cond).into_iter();
+        let warnings = calls.filter_map(|(call, positive)| match positive {
+            false => Some((call, "ends the loop, because it is negated".to_string())),
+            true if self.text(name) == "LIMITED_WHILE" => None,
+            true => Some((call, format!("this `{}` loop may not terminate", self.text(name)))),
+        });
+        Some(warnings.collect())
+    }
+
     /// The ConsumeBool() calls that are whole terms of a condition, with the
     /// flag of `condition_terms`.
     fn deciding_bools(&self, mut cond: Range<usize>) -> Vec<(usize, bool)> {
@@ -618,9 +640,12 @@ fn transform(src: &str) -> (String, Vec<Replacement>, Vec<Warning>) {
     let mut input_checks: HashMap<usize, Rewrite> = HashMap::new();
     let mut pin_warnings: HashMap<usize, String> = HashMap::new(); // by token of the call
     while i < source.toks.len() {
-        if source.text(i) == "if" {
-            pin_warnings.extend(source.if_warnings(i).unwrap_or_default());
-        }
+        let decides = match source.text(i) {
+            "if" => source.if_warnings(i),
+            "while" | "for" | "LIMITED_WHILE" => source.loop_warnings(i),
+            _ => None,
+        };
+        pin_warnings.extend(decides.unwrap_or_default());
         let in_loop_cond = loop_cond.contains(&i);
         if !source.is_candidate(i) && !(in_loop_cond && source.text(i) == "remaining_bytes") {
             i += 1;
@@ -1219,6 +1244,49 @@ mod tests {
         for src in ["if (get().ConsumeBool()) return;", "#define F(x) if (x.ConsumeBool()) return;"] {
             assert_eq!(pinned(src), [], "{src}");
             assert_eq!(skipped(src).len(), 1, "{src}");
+        }
+    }
+
+    #[test]
+    fn pinned_loop_without_a_limit_is_reported() {
+        for (src, want, keyword) in [
+            ("while (x.ConsumeBool()) { work(); }", "while (true) { work(); }", "while"),
+            ("while (x.ConsumeBool() && env.RunOne()) {}", "while (true && env.RunOne()) {}", "while"),
+            ("while (a || (b && x->p.ConsumeBool())) {}", "while (a || (b && true)) {}", "while"),
+            ("do { work(); } while (x.ConsumeBool());", "do { work(); } while (true);", "while"),
+            ("for (int i = 0; x.ConsumeBool(); ++i) {}", "for (int i = 0; true; ++i) {}", "for"),
+            ("for (; i < 9 && x.ConsumeBool();) {}", "for (; i < 9 && true;) {}", "for"),
+        ] {
+            assert_eq!(t(src), want);
+            assert_eq!(pinned(src), [(1, format!("this `{keyword}` loop may not terminate"))], "{src}");
+        }
+    }
+
+    #[test]
+    fn pinned_loop_that_never_runs_is_reported() {
+        for src in ["while (!x.ConsumeBool()) {}", "LIMITED_WHILE(a && !x.ConsumeBool(), 10) {}"] {
+            let got = pinned(src);
+            assert_eq!(got.len(), 1, "{src}: {got:?}");
+            assert!(got[0].1.contains("ends the loop"), "{src}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn bounded_loops_are_not_reported() {
+        for src in [
+            "LIMITED_WHILE(x.ConsumeBool(), 10) {}",
+            "LIMITED_WHILE(a && x.ConsumeBool(), 10) {}",
+            "while (i < 10) { x.ConsumeBool(); }",
+            "while (f(x.ConsumeBool())) {}",
+            "for (auto& v : f(x.ConsumeBool())) {}",
+            "for (bool b = x.ConsumeBool(); b; b = false) {}",
+            "for (;;) { x.ConsumeBool(); }",
+            "for (int i = 0; i < 9; x.ConsumeBool()) {}",
+            "while (x.ConsumeBool()",
+            "for (;x.ConsumeBool()",
+            "for (;x.ConsumeBool())",
+        ] {
+            assert_eq!(pinned(src), [], "{src}");
         }
     }
 }

@@ -92,6 +92,11 @@ choice. These calls are still pinned, and reported as
   `if (cond && x.ConsumeBool()) return;`.
 - The call is negated, so that the body of the `if` is skipped, as in
   `if (!x.ConsumeBool()) { work(); }`.
+- The call decides a `while`, `do ... while` or `for` loop, as in
+  `while (x.ConsumeBool())`. The original loop ends when the input runs out, but
+  `while (true)` may never end. Look for a `break` or another bound in the body,
+  or add one before running the harness.
+- The call is negated in a loop condition, so that the loop ends.
 
 ### Other helpers
 
@@ -125,6 +130,9 @@ locating and rewriting these calls:
   rare cases the slow path is the *minimum* of a range, or a particular
   `CallOneOf` branch. `CallOneOf` selection is intentionally left alone because
   which branch is most expensive is harness-specific.
+- `while (x.remaining_bytes() > 0)` is left unchanged, but pinned calls in its
+  body no longer consume input. If nothing else in the body does, the loop may
+  not end. This is not reported.
 - Raw string literals are not recognised as such. One that contains a `"` can
   confuse the scanner.
 - The rewritten harness is meant for profiling, not for committing.
