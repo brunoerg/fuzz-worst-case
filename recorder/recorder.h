@@ -27,6 +27,8 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <optional>
 
 namespace fuzz_worst_case {
 
@@ -53,6 +55,27 @@ struct Event {
     size_t size;
 };
 
+/// A scalar call while recording with a plan. Values are stored as the offset
+/// from the minimum, so the domain is always [0, range].
+struct Decision {
+    uint64_t range;
+    uint64_t offset;
+    bool pinned;
+};
+
+/// Values to force while recording. Calls that it says nothing about return
+/// what they do without a plan.
+struct Plan {
+    /// By the index of the decision, in the order of the calls. An earlier
+    /// value can change which call has an index, so one that is out of range
+    /// for the call is ignored.
+    std::map<size_t, uint64_t> offsets;
+    /// For every other decision with at most `max_choices` values, if it has
+    /// this one.
+    std::optional<uint64_t> fill;
+    uint64_t max_choices{256};
+};
+
 struct State {
     Mode mode{Mode::OFF};
     size_t max_len{1 << 20};
@@ -71,6 +94,8 @@ struct State {
     size_t seed_back{0};
     bool input_left_last{false};      //!< nothing was consumed since PinInputLeft()
     bool remaining_used{false};       //!< remaining_bytes() was called
+    const Plan* plan{nullptr};        //!< values to force, if any
+    std::vector<Decision> decisions;  //!< only filled if there is a plan
 
     // The current replay.
     size_t next_event{0};
@@ -137,6 +162,22 @@ inline void Log(const Event& event, bool compare_value = true)
     if (std::strcmp(want.name, event.name) != 0) Diverged(event);
     if (compare_value && (want.value != event.value || want.size != event.size)) Diverged(event);
     ++s.next_event;
+}
+
+/// The offset that the plan has for the next decision, if any.
+inline std::optional<uint64_t> PlannedOffset(uint64_t range)
+{
+    const State& s{g_state};
+    if (!s.plan) return std::nullopt;
+    const auto it{s.plan->offsets.find(s.decisions.size())};
+    if (it != s.plan->offsets.end() && it->second <= range) return it->second;
+    if (s.plan->fill && range < s.plan->max_choices && *s.plan->fill <= range) return s.plan->fill;
+    return std::nullopt;
+}
+
+inline void AddDecision(const Decision& decision)
+{
+    if (g_state.plan) g_state.decisions.push_back(decision);
 }
 
 template <typename T>
@@ -246,14 +287,17 @@ public:
     template <typename T>
     T ConsumeIntegral()
     {
-        return Scalar("ConsumeIntegral", [](Real& r) { return r.ConsumeIntegral<T>(); });
+        constexpr T MIN{std::numeric_limits<T>::min()};
+        return Choose("ConsumeIntegral", MIN, Range(MIN, std::numeric_limits<T>::max()),
+                      [](Real& r) { return r.ConsumeIntegral<T>(); });
     }
 
     template <typename T>
     T ConsumeIntegralInRange(T min, T max)
     {
         CheckRange(min, max);
-        return Scalar("ConsumeIntegralInRange", [&](Real& r) { return r.ConsumeIntegralInRange<T>(min, max); });
+        return Choose("ConsumeIntegralInRange", min, Range(min, max),
+                      [&](Real& r) { return r.ConsumeIntegralInRange<T>(min, max); });
     }
 
     template <typename T>
@@ -278,13 +322,14 @@ public:
 
     bool ConsumeBool()
     {
-        return Scalar("ConsumeBool", [](Real& r) { return r.ConsumeBool(); });
+        return Choose("ConsumeBool", false, 1, [](Real& r) { return r.ConsumeBool(); });
     }
 
     template <typename T>
     T ConsumeEnum()
     {
-        return Scalar("ConsumeEnum", [](Real& r) { return r.ConsumeEnum<T>(); });
+        return Choose("ConsumeEnum", T{}, static_cast<uint32_t>(T::kMaxValue),
+                      [](Real& r) { return r.ConsumeEnum<T>(); });
     }
 
     template <typename T, size_t size>
@@ -330,7 +375,7 @@ public:
 
     bool PinBool()
     {
-        return Pin("PinBool", true, {1}, [](Real& r) { return r.ConsumeBool(); });
+        return PinChoice("PinBool", true, 1, [](Real& r) { return r.ConsumeBool(); });
     }
 
     template <typename T>
@@ -343,15 +388,15 @@ public:
     T PinIntegralInRange(T min, T max)
     {
         CheckRange(min, max);
-        return Pin("PinIntegralInRange", max, MaxBytes(static_cast<uint64_t>(max) - static_cast<uint64_t>(min)),
-                   [&](Real& r) { return r.ConsumeIntegralInRange<T>(min, max); });
+        return PinChoice("PinIntegralInRange", max, Range(min, max),
+                         [&](Real& r) { return r.ConsumeIntegralInRange<T>(min, max); });
     }
 
     template <typename T>
     T PinEnum()
     {
-        return Pin("PinEnum", T::kMaxValue, MaxBytes(static_cast<uint32_t>(T::kMaxValue)),
-                   [](Real& r) { return r.ConsumeEnum<T>(); });
+        return PinChoice("PinEnum", T::kMaxValue, static_cast<uint32_t>(T::kMaxValue),
+                         [](Real& r) { return r.ConsumeEnum<T>(); });
     }
 
     template <typename T>
@@ -513,37 +558,77 @@ private:
         });
     }
 
+    /// The bytes of the seed for a call that takes `width` from the end.
+    std::vector<uint8_t> TakeBack(size_t width)
+    {
+        std::vector<uint8_t> bytes(width); // zeros after the end of the seed
+        for (uint8_t& byte : bytes) {
+            if (m_real.remaining_bytes() == 0) break;
+            byte = m_real.ConsumeIntegral<uint8_t>();
+            ++fuzz_worst_case::g_state.seed_back;
+        }
+        return bytes;
+    }
+
     template <typename F>
     Result<F> Scalar(const char* name, F consume)
     {
-        Result<F> result;
-        if (Recording()) {
-            std::vector<uint8_t> bytes(Width(consume)); // zeros after the end of the seed
-            for (uint8_t& byte : bytes) {
-                if (m_real.remaining_bytes() == 0) break;
-                byte = m_real.ConsumeIntegral<uint8_t>();
-                ++fuzz_worst_case::g_state.seed_back;
-            }
-            result = AddBack(bytes, /*pinned=*/false, consume);
-        } else {
-            result = consume(m_real);
-        }
+        const Result<F> result{Recording() ? AddBack(TakeBack(Width(consume)), /*pinned=*/false, consume) :
+                                             consume(m_real)};
+        fuzz_worst_case::Log({name, fuzz_worst_case::ToBits(result), 0});
+        return result;
+    }
+
+    /// A call that returns one of the values from `min` to `min + range`, and
+    /// for which a plan can choose which one.
+    template <typename T, typename F>
+    T Choose(const char* name, T min, uint64_t range, F consume)
+    {
+        if (!Recording()) return Scalar(name, consume);
+        // A planned value replaces that of the seed, but still uses up its
+        // bytes. Otherwise all later calls would read other ones.
+        std::vector<uint8_t> bytes{TakeBack(Width(consume))};
+        if (const auto planned{fuzz_worst_case::PlannedOffset(range)}) bytes = Encode(range, *planned);
+        const T result{AddBack(bytes, /*pinned=*/false, consume)};
+        fuzz_worst_case::AddDecision({range, Range(min, result), /*pinned=*/false});
         fuzz_worst_case::Log({name, fuzz_worst_case::ToBits(result), 0});
         return result;
     }
 
     size_t PickIndex(size_t size)
     {
-        return Scalar("PickValueInArray", [&](Real& r) { return r.ConsumeIntegralInRange<size_t>(0, size - 1); });
+        return Choose("PickValueInArray", size_t{0}, size - 1,
+                      [&](Real& r) { return r.ConsumeIntegralInRange<size_t>(0, size - 1); });
     }
 
-    /// The bytes from which a range of this size decodes to its maximum: the
-    /// size itself, most significant byte first.
-    static std::vector<uint8_t> MaxBytes(uint64_t range)
+    /// The distance between two values, computed like the real provider does.
+    template <typename T>
+    static constexpr uint64_t Range(T min, T max)
+    {
+        return static_cast<uint64_t>(max) - static_cast<uint64_t>(min);
+    }
+
+    /// The bytes from which a range of this size decodes to its minimum plus
+    /// `offset`: that number, most significant byte first. The size determines
+    /// how many bytes are read.
+    static std::vector<uint8_t> Encode(uint64_t range, uint64_t offset)
     {
         std::vector<uint8_t> bytes;
-        for (; range > 0; range >>= 8) bytes.insert(bytes.begin(), static_cast<uint8_t>(range));
+        for (; range > 0; range >>= 8, offset >>= 8) bytes.insert(bytes.begin(), static_cast<uint8_t>(offset));
         return bytes;
+    }
+
+    /// Pin a call to `max`, the last of `range + 1` values, unless there is a
+    /// plan that chooses another one.
+    template <typename T, typename F>
+    T PinChoice(const char* name, T max, uint64_t range, F consume)
+    {
+        if (!Recording()) return Pin(name, max, {}, consume);
+        const uint64_t offset{fuzz_worst_case::PlannedOffset(range).value_or(range)};
+        const T result{AddBack(Encode(range, offset), /*pinned=*/true, consume)};
+        fuzz_worst_case::AddDecision({range, offset, /*pinned=*/true});
+        fuzz_worst_case::Log({name, fuzz_worst_case::ToBits(result), 0});
+        return result;
     }
 
     template <typename T, typename F>
@@ -553,6 +638,7 @@ private:
         return Pin(name, want, std::vector<uint8_t>(Width(consume), 0xff), consume);
     }
 
+    /// `bytes` are those to record, in the order of consumption.
     template <typename T, typename F>
     T Pin(const char* name, T want, const std::vector<uint8_t>& bytes, F consume)
     {

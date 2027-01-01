@@ -174,3 +174,20 @@ fn endless_harness_is_stopped() {
     assert!(stderr(&out).contains("size limit"), "{}", stderr(&out));
     assert!(!harness.0.join("input").exists());
 }
+
+#[test]
+fn forced_values_are_encoded_exactly() {
+    let Some(cxx) = compiler() else { return };
+    let program = std::env::temp_dir().join(format!("fuzz-worst-case-encoding-{}", std::process::id()));
+    succeed(
+        Command::new(cxx)
+            .args(["-std=c++17", "-include"])
+            .arg(repo().join("recorder/recorder.h"))
+            .arg(repo().join("tests/harness/encoding.cpp"))
+            .arg("-o")
+            .arg(&program),
+    );
+    let out = Command::new(&program).output().unwrap();
+    let _ = fs::remove_file(&program);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+}
