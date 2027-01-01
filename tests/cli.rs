@@ -96,3 +96,16 @@ fn output_refuses_the_input_file() {
         assert_eq!(read(&input), SRC, "{output}");
     }
 }
+
+#[test]
+fn skipped_calls_are_reported_on_stderr() {
+    let dir = TempDir::new("skipped");
+    dir.file("h.cpp", "int a;\nbool b = get().ConsumeBool();\n");
+    let out = run(&dir, &["h.cpp"]);
+    assert!(out.status.success());
+    assert!(
+        stderr(&out).contains("h.cpp:2: warning: ConsumeBool left unchanged: receiver"),
+        "{}",
+        stderr(&out)
+    );
+}

@@ -22,6 +22,7 @@
 //! worst case.
 
 use std::io::{ErrorKind, Write};
+use std::ops::Range;
 use std::process::ExitCode;
 
 #[derive(Debug)]
@@ -30,6 +31,14 @@ struct Replacement {
     line: usize,
     old: String,
     new: String,
+}
+
+/// A call that looks transformable but was left unchanged.
+#[derive(Debug)]
+struct Skipped {
+    line: usize,
+    what: String,
+    reason: String,
 }
 
 struct Args {
@@ -50,10 +59,11 @@ OPTIONS:\n\
     -o, --output <FILE>   Write the rewritten harness to FILE (not the input)\n\
     -i, --in-place        Overwrite the harness in place (creates <FILE>.bak,\n\
                           which must not exist yet)\n\
-    -q, --quiet           Do not print the change report to stderr\n\
+    -q, --quiet           Do not print the change report and warnings to stderr\n\
     -h, --help            Show this help\n\
 \n\
-With no -o/-i the rewritten harness is printed to stdout and the report to stderr."
+With no -o/-i the rewritten harness is printed to stdout and the report to stderr.\n\
+Calls that should have been rewritten but were not are reported as warnings."
     );
 }
 
@@ -94,107 +104,43 @@ fn parse_args() -> Result<Args, String> {
     Ok(Args { input, output, in_place, quiet })
 }
 
-/// Is the `'` at index `i` a C++ digit separator (e.g. `4'040'000`) rather than
-/// the opening of a character literal? A separator sits between two hex digits.
-fn is_digit_separator(s: &[u8], i: usize) -> bool {
-    i > 0
-        && i + 1 < s.len()
-        && s[i - 1].is_ascii_hexdigit()
-        && s[i + 1].is_ascii_hexdigit()
-}
-
 fn is_ident_start(c: u8) -> bool {
-    c == b'_' || c.is_ascii_alphabetic()
+    // Bytes >= 128 belong to UTF-8 encoded characters, which C++ allows in
+    // identifiers. This also keeps token boundaries on character boundaries.
+    c == b'_' || c.is_ascii_alphabetic() || c >= 128
 }
 fn is_ident_char(c: u8) -> bool {
-    c == b'_' || c.is_ascii_alphanumeric()
+    is_ident_start(c) || c.is_ascii_digit()
 }
 
-/// Given that `s[open]` is an opening delimiter, return the index of the
-/// matching closing delimiter, skipping nested () [] {}, strings, chars and
-/// comments. Returns None if unbalanced.
-fn match_delim(s: &[u8], open: usize) -> Option<usize> {
-    let mut depth = 0i32;
-    let mut i = open;
-    while i < s.len() {
-        let c = s[i];
-        match c {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            b'"' => {
-                i = skip_string(s, i);
-                continue;
-            }
-            b'\'' if !is_digit_separator(s, i) => {
-                i = skip_char(s, i);
-                continue;
-            }
-            b'/' if i + 1 < s.len() && s[i + 1] == b'/' => {
-                i = skip_line_comment(s, i);
-                continue;
-            }
-            b'/' if i + 1 < s.len() && s[i + 1] == b'*' => {
-                i = skip_block_comment(s, i);
-                continue;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Given `s[open] == '<'`, return index of the matching '>' by angle-bracket
-/// depth. Bails out (None) on `;` or `)` which can never appear inside a real
-/// template argument list, guarding against mistaking `a < b` for a template.
-fn match_angle(s: &[u8], open: usize) -> Option<usize> {
-    let mut depth = 0i32;
-    let mut i = open;
-    while i < s.len() {
-        match s[i] {
-            b'<' => depth += 1,
-            b'>' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            b';' | b')' | b'{' | b'}' => return None,
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-fn skip_string(s: &[u8], start: usize) -> usize {
-    // start points at opening '"'. Handle simple escapes (not raw strings).
+/// Given that `s[start]` opens a string or char literal, return the offset just
+/// past its closing quote, or None if it is unterminated. Handles simple
+/// escapes (not raw strings).
+fn skip_quoted(s: &[u8], start: usize) -> Option<usize> {
     let mut i = start + 1;
     while i < s.len() {
         match s[i] {
             b'\\' => i += 2,
-            b'"' => return i + 1,
+            c if c == s[start] => return Some(i + 1),
             _ => i += 1,
         }
     }
-    s.len() // unterminated; an escape may have stepped past the end
+    None
 }
 
-fn skip_char(s: &[u8], start: usize) -> usize {
-    let mut i = start + 1;
+/// Return the offset just past a number. It covers digit separators
+/// (`4'040'000`), so those are not mistaken for char literals.
+fn skip_number(s: &[u8], start: usize) -> usize {
+    let mut i = start;
     while i < s.len() {
         match s[i] {
-            b'\\' => i += 2,
-            b'\'' => return i + 1,
-            _ => i += 1,
+            b'.' => i += 1,
+            b'\'' if i + 1 < s.len() && is_ident_char(s[i + 1]) => i += 2,
+            c if is_ident_char(c) => i += 1,
+            _ => break,
         }
     }
-    s.len() // unterminated; an escape may have stepped past the end
+    i
 }
 
 fn skip_line_comment(s: &[u8], start: usize) -> usize {
@@ -216,324 +162,345 @@ fn skip_block_comment(s: &[u8], start: usize) -> usize {
     s.len()
 }
 
-/// Split a comma-separated list (the inside of a `(...)`) on top-level commas.
-///
-/// Only `()[]{}` count toward nesting depth; `<`/`>` are deliberately ignored
-/// because in this context they are overwhelmingly comparison operators
-/// (`remaining_bytes() > 0`) rather than template brackets. Template argument
-/// lists are parsed separately via `match_angle`, so a comma inside a template
-/// *value* (e.g. `std::map<int,int>`) is the only thing this would mis-split,
-/// which essentially never occurs as a Consume argument.
-fn split_top_level_commas(inner: &str) -> Vec<String> {
-    let b = inner.as_bytes();
-    let mut parts = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < b.len() {
-        match b[i] {
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth -= 1,
-            b'"' => {
-                i = skip_string(b, i);
-                continue;
-            }
-            b'\'' if !is_digit_separator(b, i) => {
-                i = skip_char(b, i);
-                continue;
-            }
-            b',' if depth == 0 => {
-                parts.push(inner[start..i].trim().to_string());
-                start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    parts.push(inner[start..].trim().to_string());
-    parts
-}
+/// Multi-character operators that must stay whole: the accessors, and those
+/// containing a `<` or `>` that is not a template bracket. `>>` is left as two
+/// tokens because it can close two template argument lists.
+const OPERATORS: [&str; 7] = ["<=>", "...", "->", "::", "<<", "<=", ">="];
 
-/// A Consume* call located in the source, with its component spans resolved.
-struct ConsumeCall {
-    name: String,
-    template: Option<String>, // inner of <...>, trimmed
-    args: Vec<String>,
-    /// byte offset just past the closing ')' of the argument list.
+/// A C++ token. Comments and whitespace are not tokens.
+struct Token {
+    start: usize,
     end: usize,
+    /// 1-based line number of `start`.
+    line: usize,
+    is_ident: bool,
 }
 
-/// Try to parse a `Consume...` call beginning at `name_start` (index of the
-/// first letter of the identifier). Returns None if it is not followed by a
-/// well-formed `(...)` (optionally preceded by `<...>`).
-fn parse_consume_call(s: &[u8], name_start: usize) -> Option<ConsumeCall> {
-    let mut i = name_start;
-    while i < s.len() && is_ident_char(s[i]) {
-        i += 1;
-    }
-    let name = std::str::from_utf8(&s[name_start..i]).ok()?.to_string();
-
-    // optional template
-    let mut j = i;
-    while j < s.len() && s[j].is_ascii_whitespace() {
-        j += 1;
-    }
-    let mut template = None;
-    if j < s.len() && s[j] == b'<' {
-        let close = match_angle(s, j)?;
-        template = Some(std::str::from_utf8(&s[j + 1..close]).ok()?.trim().to_string());
-        j = close + 1;
-        while j < s.len() && s[j].is_ascii_whitespace() {
-            j += 1;
-        }
-    }
-
-    // argument list
-    if j >= s.len() || s[j] != b'(' {
-        return None;
-    }
-    let close = match_delim(s, j)?;
-    let inner = std::str::from_utf8(&s[j + 1..close]).ok()?;
-    let args = if inner.trim().is_empty() {
-        Vec::new()
-    } else {
-        split_top_level_commas(inner)
-    };
-
-    Some(ConsumeCall { name, template, args, end: close + 1 })
-}
-
-/// Compute the worst-case replacement text for a parsed Consume call, or None
-/// if this Consume* helper has no scalar worst case we can express.
-fn worst_case(call: &ConsumeCall) -> Option<String> {
-    let t = call.template.as_deref();
-    match call.name.as_str() {
-        "ConsumeBool" => Some("true".to_string()),
-        "ConsumeIntegral" | "ConsumeFloatingPoint" => {
-            let t = t?;
-            Some(format!("std::numeric_limits<{t}>::max()"))
-        }
-        "ConsumeIntegralInRange" | "ConsumeFloatingPointInRange" => {
-            let hi = call.args.get(1)?;
-            match t {
-                Some(t) => Some(format!("static_cast<{t}>({hi})")),
-                None => Some(format!("({hi})")),
-            }
-        }
-        "ConsumeProbability" => {
-            let t = t?;
-            Some(format!("static_cast<{t}>(1)"))
-        }
-        "ConsumeEnum" => {
-            let t = t?;
-            Some(format!("{t}::kMaxValue"))
-        }
-        _ => None,
-    }
-}
-
-/// Rewrite `src`, returning the new source and the list of replacements made.
-fn transform(src: &str) -> (String, Vec<Replacement>) {
+/// Tokenize `src`. An unterminated string or char literal extends to the end of
+/// the file; its line is returned as the second value.
+fn tokenize(src: &str) -> (Vec<Token>, Option<usize>) {
     let s = src.as_bytes();
-    let mut out = String::with_capacity(src.len() + 64);
-    let mut reps: Vec<Replacement> = Vec::new();
-    // running line counter for `out`'s current write position == s[i]
+    let mut toks = Vec::new();
+    let mut unterminated = None;
     let mut line = 1usize;
     let mut i = 0usize;
-
-    // helper to push a verbatim byte range to out while counting newlines
-    macro_rules! push_range {
-        ($from:expr, $to:expr) => {{
-            for &c in &s[$from..$to] {
-                if c == b'\n' {
-                    line += 1;
-                }
-            }
-            out.push_str(std::str::from_utf8(&s[$from..$to]).unwrap_or(""));
-        }};
-    }
-
     while i < s.len() {
         let c = s[i];
-
-        // skip & copy comments / string / char literals verbatim
-        if c == b'/' && i + 1 < s.len() && s[i + 1] == b'/' {
-            let end = skip_line_comment(s, i);
-            push_range!(i, end);
-            i = end;
-            continue;
-        }
-        if c == b'/' && i + 1 < s.len() && s[i + 1] == b'*' {
-            let end = skip_block_comment(s, i);
-            push_range!(i, end);
-            i = end;
-            continue;
-        }
-        if c == b'"' {
-            let end = skip_string(s, i);
-            push_range!(i, end);
-            i = end;
-            continue;
-        }
-        if c == b'\'' && !is_digit_separator(s, i) {
-            let end = skip_char(s, i);
-            push_range!(i, end);
-            i = end;
-            continue;
-        }
-
-        // identifier: detect LIMITED_WHILE; otherwise copy verbatim. Detecting
-        // identifiers as a unit prevents matching `.Consume...` substrings that
-        // are part of a larger token.
-        if is_ident_start(c) && (i == 0 || !is_ident_char(s[i - 1])) {
-            let mut j = i;
-            while j < s.len() && is_ident_char(s[j]) {
-                j += 1;
-            }
-            let word = &src[i..j];
-            if word == "LIMITED_WHILE" {
-                if let Some(rep) = try_limited_while(s, i, j, line) {
-                    out.push_str(&rep.new);
-                    i = rep.start_advance;
-                    line = rep.line_after;
-                    reps.push(rep.replacement);
-                    continue;
-                }
-            }
-            push_range!(i, j);
-            i = j;
-            continue;
-        }
-
-        // accessor `.` or `->` possibly introducing a Consume call
-        let accessor_len = if c == b'.' && !(i + 1 < s.len() && s[i + 1] == b'.') {
-            1
-        } else if c == b'-' && i + 1 < s.len() && s[i + 1] == b'>' {
-            2
+        let mut is_token = true;
+        let end = if c.is_ascii_whitespace() {
+            is_token = false;
+            i + 1
+        } else if src[i..].starts_with("//") {
+            is_token = false;
+            skip_line_comment(s, i)
+        } else if src[i..].starts_with("/*") {
+            is_token = false;
+            skip_block_comment(s, i)
+        } else if c == b'"' || c == b'\'' {
+            skip_quoted(s, i).unwrap_or_else(|| {
+                unterminated = Some(line);
+                s.len()
+            })
+        } else if c.is_ascii_digit() {
+            skip_number(s, i)
+        } else if is_ident_start(c) {
+            i + s[i..].iter().take_while(|&&b| is_ident_char(b)).count()
         } else {
-            0
+            i + OPERATORS.iter().find(|op| src[i..].starts_with(**op)).map_or(1, |op| op.len())
         };
-        if accessor_len > 0 {
-            let name_start = i + accessor_len;
-            if name_start < s.len()
-                && is_ident_start(s[name_start])
-                && src[name_start..].starts_with("Consume")
-            {
-                if let Some(call) = parse_consume_call(s, name_start) {
-                    if let Some(new_text) = worst_case(&call) {
-                        // The receiver identifier was already written to `out`.
-                        // Strip "<ws>receiver" so the call becomes a literal.
-                        let trimmed = out.trim_end_matches([' ', '\t']);
-                        let recv_len = trimmed
-                            .as_bytes()
-                            .iter()
-                            .rev()
-                            .take_while(|&&b| is_ident_char(b))
-                            .count();
-                        // Only rewrite when the receiver is a plain identifier
-                        // (e.g. `fdp`). Complex receivers like `foo().Consume...`
-                        // are left untouched to stay safe.
-                        if recv_len > 0 {
-                            let new_out_len = trimmed.len() - recv_len;
-                            let receiver = out[new_out_len..].to_string();
-                            out.truncate(new_out_len);
-                            let old = format!("{}{}{}", receiver, accessor_str(accessor_len), &src[name_start..call.end]);
-                            out.push_str(&new_text);
-                            reps.push(Replacement {
-                                line,
-                                old,
-                                new: new_text,
-                            });
-                            // count newlines we skipped over inside the call args
-                            for &b in &s[i..call.end] {
-                                if b == b'\n' {
-                                    line += 1;
-                                }
-                            }
-                            i = call.end;
-                            continue;
-                        }
-                    }
-                }
-            }
-            // not a transformable Consume call: copy the accessor verbatim
-            push_range!(i, i + accessor_len);
-            i += accessor_len;
-            continue;
+        if is_token {
+            toks.push(Token { start: i, end, line, is_ident: is_ident_start(c) });
         }
-
-        // default: copy one character, keeping multi-byte UTF-8 intact
-        let mut end = i + 1;
-        while !src.is_char_boundary(end) {
-            end += 1;
-        }
-        push_range!(i, end);
+        line += s[i..end].iter().filter(|&&b| b == b'\n').count();
         i = end;
     }
-
-    (out, reps)
+    (toks, unterminated)
 }
 
-fn accessor_str(len: usize) -> &'static str {
-    if len == 2 {
-        "->"
-    } else {
-        "."
-    }
+/// Is `name` a Consume* helper with a scalar worst case?
+fn is_scalar_consume(name: &str) -> bool {
+    matches!(
+        name,
+        "ConsumeBool"
+            | "ConsumeIntegral"
+            | "ConsumeIntegralInRange"
+            | "ConsumeFloatingPoint"
+            | "ConsumeFloatingPointInRange"
+            | "ConsumeProbability"
+            | "ConsumeEnum"
+    )
 }
 
-struct LimitedWhileRewrite {
+/// Keywords that can directly precede an expression, so are never part of a
+/// receiver.
+fn is_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "return" | "co_return" | "co_yield" | "co_await" | "throw" | "case" | "else" | "do" | "template"
+            | "new" | "delete" | "sizeof" | "and" | "or" | "not" | "xor" | "bitand" | "bitor" | "compl"
+    )
+}
+
+/// A rewrite of one call. `first`, `last` and `kept` are token indices.
+struct Rewrite {
+    first: usize,
+    /// The closing `)`.
+    last: usize,
     new: String,
-    start_advance: usize,
-    line_after: usize,
-    replacement: Replacement,
+    /// The argument that is carried over into `new`.
+    kept: Range<usize>,
 }
 
-/// `name_start..name_end` spans the `LIMITED_WHILE` token. Rewrite the first
-/// macro argument (the loop condition) to `true`.
-fn try_limited_while(s: &[u8], name_start: usize, name_end: usize, line: usize) -> Option<LimitedWhileRewrite> {
-    let mut j = name_end;
-    while j < s.len() && s[j].is_ascii_whitespace() {
-        j += 1;
-    }
-    if j >= s.len() || s[j] != b'(' {
-        return None;
-    }
-    let close = match_delim(s, j)?;
-    let inner = std::str::from_utf8(&s[j + 1..close]).ok()?;
-    let parts = split_top_level_commas(inner);
-    if parts.len() < 2 {
-        return None; // not the 2-arg macro we expect
-    }
-    // keep everything except the first arg, which becomes `true`
-    let rest = parts[1..].join(", ");
-    let new = format!("LIMITED_WHILE(true, {rest})");
+struct Source<'a> {
+    src: &'a str,
+    toks: Vec<Token>,
+}
 
-    let mut line_after = line;
-    for &b in &s[name_start..close + 1] {
-        if b == b'\n' {
-            line_after += 1;
+impl<'a> Source<'a> {
+    /// Text of token `i`, or "" past the end.
+    fn text(&self, i: usize) -> &'a str {
+        self.toks.get(i).map_or("", |t| &self.src[t.start..t.end])
+    }
+
+    /// Source text covered by a range of tokens, without surrounding comments.
+    fn span(&self, r: &Range<usize>) -> &'a str {
+        if r.is_empty() {
+            return "";
+        }
+        &self.src[self.toks[r.start].start..self.toks[r.end - 1].end]
+    }
+
+    /// Given that token `open` is an opening delimiter, return the matching
+    /// closing one, or None if unbalanced.
+    fn match_delim(&self, open: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        for i in open..self.toks.len() {
+            match self.text(i) {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Given that token `open` is `<`, return the matching `>`. Bails out
+    /// (None) on tokens which can never appear inside a real template argument
+    /// list, guarding against mistaking `a < b` for a template.
+    fn match_angle(&self, open: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        for i in open..self.toks.len() {
+            match self.text(i) {
+                "<" => depth += 1,
+                ">" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                ";" | ")" | "{" | "}" => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Split the tokens inside a `(...)` on top-level commas.
+    fn split_args(&self, inner: Range<usize>) -> Vec<Range<usize>> {
+        if inner.is_empty() {
+            return Vec::new();
+        }
+        let mut parts = Vec::new();
+        let mut depth = 0i32;
+        let mut start = inner.start;
+        for i in inner.clone() {
+            match self.text(i) {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth -= 1,
+                "," if depth == 0 => {
+                    parts.push(start..i);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        parts.push(start..inner.end);
+        parts
+    }
+
+    /// Parse the argument list opening at token `open`, which must hold exactly
+    /// `expected` arguments. Returns them and the closing `)`.
+    fn parse_args(&self, open: usize, expected: usize) -> Result<(Vec<Range<usize>>, usize), String> {
+        if self.text(open) != "(" {
+            return Err("no argument list found".to_string());
+        }
+        let close = self.match_delim(open).ok_or("unbalanced argument list")?;
+        let args = self.split_args(open + 1..close);
+        if args.len() != expected {
+            return Err(format!("expected {expected} argument(s), found {}", args.len()));
+        }
+        if args.iter().any(|a| a.is_empty()) {
+            return Err("empty argument".to_string());
+        }
+        Ok((args, close))
+    }
+
+    /// Does token `i` look like the start of a call we are meant to rewrite?
+    fn is_candidate(&self, i: usize) -> bool {
+        let name = self.text(i);
+        let next = self.text(i + 1);
+        (name == "LIMITED_WHILE" && next == "(") || (is_scalar_consume(name) && (next == "(" || next == "<"))
+    }
+
+    /// Find the first token of the receiver chain (`a->b.c`, `ns::fdp`) of the
+    /// member call whose name is token `name`.
+    fn receiver_start(&self, name: usize) -> Result<usize, String> {
+        if name == 0 || !matches!(self.text(name - 1), "." | "->") {
+            return Err("not called through `.` or `->`".to_string());
+        }
+        // Walk back over `identifier accessor` pairs.
+        let mut accessor = name - 1;
+        loop {
+            let before = accessor.checked_sub(1);
+            match before {
+                Some(id) if self.toks[id].is_ident && !is_keyword(self.text(id)) => {
+                    if id == 0 || !matches!(self.text(id - 1), "." | "->" | "::") {
+                        return Ok(id);
+                    }
+                    accessor = id - 1;
+                }
+                // A leading `::`, unless it qualifies something like `T<int>`.
+                _ if self.text(accessor) == "::"
+                    && !before.is_some_and(|b| matches!(self.text(b), ">" | ")" | "]")) =>
+                {
+                    return Ok(accessor);
+                }
+                _ => return Err("receiver is not a plain chain of names".to_string()),
+            }
         }
     }
-    let old = std::str::from_utf8(&s[name_start..close + 1]).ok()?.to_string();
-    Some(LimitedWhileRewrite {
-        new: new.clone(),
-        start_advance: close + 1,
-        line_after,
-        replacement: Replacement { line, old, new },
-    })
+
+    /// Replace a Consume* call, including its receiver, by its worst case.
+    fn rewrite_consume(&self, name: usize) -> Result<Rewrite, String> {
+        let first = self.receiver_start(name)?;
+        let mut open = name + 1;
+        let mut template = None;
+        if self.text(open) == "<" {
+            let close = self.match_angle(open).ok_or("cannot parse the template arguments")?;
+            template = Some(self.span(&(open + 1..close))).filter(|t| !t.is_empty());
+            open = close + 1;
+        }
+        let in_range = self.text(name).ends_with("InRange");
+        let (args, last) = self.parse_args(open, if in_range { 2 } else { 0 })?;
+        let explicit = template.ok_or("no explicit template argument");
+        let mut kept = last..last;
+        let new = match self.text(name) {
+            "ConsumeBool" => "true".to_string(),
+            "ConsumeIntegral" | "ConsumeFloatingPoint" => format!("std::numeric_limits<{}>::max()", explicit?),
+            "ConsumeProbability" => format!("static_cast<{}>(1)", explicit?),
+            "ConsumeEnum" => format!("{}::kMaxValue", explicit?),
+            _ => {
+                kept = args[1].clone();
+                let hi = self.span(&kept);
+                match template {
+                    Some(t) => format!("static_cast<{t}>({hi})"),
+                    None => format!("({hi})"),
+                }
+            }
+        };
+        Ok(Rewrite { first, last, new, kept })
+    }
+
+    /// Replace the first argument (the loop condition) of a LIMITED_WHILE.
+    fn rewrite_limited_while(&self, name: usize) -> Result<Rewrite, String> {
+        let (args, last) = self.parse_args(name + 1, 2)?;
+        let kept = args[1].clone();
+        let new = format!("LIMITED_WHILE(true, {})", self.span(&kept));
+        Ok(Rewrite { first: name, last, new, kept })
+    }
 }
 
-fn print_report(reps: &[Replacement], path: &str) {
-    if reps.is_empty() {
-        eprintln!("fuzz-worst-case: no transformable patterns found in {path}");
-        return;
+/// Rewrite `src`, returning the new source, the replacements made, and the
+/// calls that look transformable but were left unchanged.
+fn transform(src: &str) -> (String, Vec<Replacement>, Vec<Skipped>) {
+    let (toks, unterminated) = tokenize(src);
+    let source = Source { src, toks };
+    let mut out = String::with_capacity(src.len() + 64);
+    let mut reps: Vec<Replacement> = Vec::new();
+    let mut skips: Vec<Skipped> = Vec::new();
+    let skip = |i: usize, reason: &str| Skipped {
+        line: source.toks[i].line,
+        what: source.text(i).to_string(),
+        reason: reason.to_string(),
+    };
+
+    let mut copied = 0usize; // src[..copied] is already in `out`
+    let mut i = 0usize;
+    while i < source.toks.len() {
+        if !source.is_candidate(i) {
+            i += 1;
+            continue;
+        }
+        let result = if source.text(i) == "LIMITED_WHILE" {
+            source.rewrite_limited_while(i)
+        } else {
+            source.rewrite_consume(i)
+        };
+        match result {
+            Ok(rw) => {
+                let (start, end) = (source.toks[rw.first].start, source.toks[rw.last].end);
+                out.push_str(&src[copied..start]);
+                if start > 0 && is_ident_char(src.as_bytes()[start - 1]) {
+                    out.push(' '); // `return::fdp.ConsumeBool()`
+                }
+                out.push_str(&rw.new);
+                copied = end;
+                reps.push(Replacement {
+                    line: source.toks[rw.first].line,
+                    old: src[start..end].to_string(),
+                    new: rw.new,
+                });
+                for k in rw.kept.filter(|&k| source.is_candidate(k)) {
+                    skips.push(skip(k, "nested in an argument of a rewritten call"));
+                }
+                i = rw.last + 1;
+            }
+            Err(reason) => {
+                skips.push(skip(i, &reason));
+                i += 1;
+            }
+        }
     }
-    eprintln!("fuzz-worst-case: {} replacement(s) in {path}", reps.len());
+    out.push_str(&src[copied..]);
+
+    if let Some(line) = unterminated {
+        skips.push(Skipped {
+            line,
+            what: "rest of file".to_string(),
+            reason: "unterminated string or char literal".to_string(),
+        });
+    }
+    (out, reps, skips)
+}
+
+fn print_report(reps: &[Replacement], skips: &[Skipped], path: &str) {
+    if reps.is_empty() {
+        eprintln!("fuzz-worst-case: no replacements in {path}");
+    } else {
+        eprintln!("fuzz-worst-case: {} replacement(s) in {path}", reps.len());
+    }
     for r in reps {
         let old = collapse_ws(&r.old);
         let new = collapse_ws(&r.new);
         eprintln!("  L{:<5} {}  ->  {}", r.line, truncate(&old, 60), truncate(&new, 60));
+    }
+    for s in skips {
+        eprintln!("{path}:{}: warning: {} left unchanged: {}", s.line, s.what, s.reason);
     }
 }
 
@@ -591,10 +558,10 @@ fn run() -> Result<(), String> {
         }
     }
 
-    let (out, reps) = transform(&src);
+    let (out, reps, skips) = transform(&src);
 
     if !args.quiet {
-        print_report(&reps, &args.input);
+        print_report(&reps, &skips, &args.input);
     }
 
     if args.in_place {
@@ -740,6 +707,88 @@ mod tests {
                 assert_eq!(t(&s), s);
             }
         }
+    }
+
+    /// The (line, call, reason) of everything reported as left unchanged.
+    fn skipped(src: &str) -> Vec<(usize, String, String)> {
+        transform(src).2.into_iter().map(|s| (s.line, s.what, s.reason)).collect()
+    }
+
+    /// Assert that `src` is left unchanged, with one warning per given reason.
+    fn assert_skipped(src: &str, reasons: &[&str]) {
+        assert_eq!(t(src), src);
+        let got = skipped(src);
+        assert_eq!(got.len(), reasons.len(), "{src}: {got:?}");
+        for (g, want) in got.iter().zip(reasons) {
+            assert!(g.2.contains(want), "{src}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn receiver_chain_is_replaced_whole() {
+        for recv in [
+            "fuzzed_file->m_fuzzed_data_provider",
+            "a->b.c",
+            "ns::fdp",
+            "::fdp",
+            "::ns::obj.fdp",
+            "this->m_fdp",
+            "a -> b . c",
+            "a->/* provider */b",
+        ] {
+            assert_eq!(t(&format!("x = {recv}.ConsumeBool();")), "x = true;", "{recv}");
+            assert_eq!(t(&format!("return {recv}->ConsumeBool();")), "return true;", "{recv}");
+            assert_eq!(t(&format!("if (!{recv}.ConsumeBool()) {{}}")), "if (!true) {}", "{recv}");
+        }
+        assert_eq!(t("return::fdp.ConsumeBool();"), "return true;");
+        assert_eq!(
+            t("f(a->b.ConsumeIntegralInRange<int>(0, 9), s.p.ConsumeBool());"),
+            "f(static_cast<int>(9), true);"
+        );
+    }
+
+    #[test]
+    fn unsafe_receivers_are_skipped() {
+        for recv in ["get()", "get().fdp", "v[0]", "v[0].fdp", "(*fdp)", "T<int>::fdp", "f(x)->a.b"] {
+            assert_skipped(&format!("x = {recv}.ConsumeBool();"), &["receiver"]);
+        }
+        assert_skipped("x = ConsumeBool();", &["not called through"]);
+    }
+
+    #[test]
+    fn receiver_on_another_line() {
+        assert_eq!(t("x = fdp\n    .ConsumeBool();\ny = 1;"), "x = true;\ny = 1;");
+        assert_eq!(t("x = a->\n  b\n  .ConsumeBool();"), "x = true;");
+        // Words of a comment are not the receiver.
+        assert_eq!(t("x = fdp // the provider\n    .ConsumeBool();"), "x = true;");
+    }
+
+    #[test]
+    fn skipped_calls_are_reported() {
+        assert_eq!(
+            skipped("a;\nx = fdp.ConsumeBool();\n\ny = get().ConsumeBool();"),
+            [(4, "ConsumeBool".to_string(), "receiver is not a plain chain of names".to_string())]
+        );
+        assert_skipped("x = fdp.ConsumeIntegral();", &["no explicit template argument"]);
+        assert_skipped("x = fdp.ConsumeBool(", &["unbalanced"]);
+        assert_skipped("LIMITED_WHILE(a, 1", &["unbalanced"]);
+        assert_skipped("x = 'a", &["unterminated"]);
+        // Nothing to report: not a call, or no scalar worst case.
+        assert_skipped("&FuzzedDataProvider::ConsumeBool; fdp.ConsumeBytes<uint8_t>(3);", &[]);
+    }
+
+    #[test]
+    fn nested_calls_in_kept_arguments_are_reported() {
+        let src = "x = fdp.ConsumeIntegralInRange<int>(fdp.ConsumeIntegral<int>(), fdp.ConsumeIntegral<int>());";
+        assert_eq!(t(src), "x = static_cast<int>(fdp.ConsumeIntegral<int>());");
+        // Only the upper bound survives, so only it is reported.
+        assert_eq!(skipped(src).len(), 1);
+        assert_eq!(skipped("LIMITED_WHILE(fdp.ConsumeBool(), fdp.ConsumeIntegral<int>()) {}").len(), 1);
+    }
+
+    #[test]
+    fn prefixed_char_literal_is_not_a_digit_separator() {
+        assert_eq!(t("c = u8'a'; x = fdp.ConsumeBool();"), "c = u8'a'; x = true;");
     }
 
     #[test]
