@@ -1,0 +1,174 @@
+//! Tests that generate the input of a toy harness and run it: the original
+//! harness, compiled with the real FuzzedDataProvider, must observe the same
+//! values on it as the rewritten one.
+//!
+//! They need a C++ compiler that finds <fuzzer/FuzzedDataProvider.h>, which is
+//! part of clang. Set CXX to choose it. Without one the tests are skipped.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn succeed(command: &mut Command) -> Output {
+    let out = command.output().unwrap_or_else(|e| panic!("{command:?}: {e}"));
+    assert!(out.status.success(), "{command:?}: {}", stderr(&out));
+    out
+}
+
+/// The compiler to use. One that is set explicitly has to work.
+fn compiler() -> Option<String> {
+    if let Ok(cxx) = std::env::var("CXX") {
+        return Some(cxx);
+    }
+    let source = repo().join("tests/harness/values.cpp");
+    let works = |cxx: &str| {
+        let out = Command::new(cxx).args(["-std=c++17", "-fsyntax-only"]).arg(&source).output();
+        out.is_ok_and(|o| o.status.success())
+    };
+    let found = ["clang++", "c++"].into_iter().find(|cxx| works(cxx)).map(str::to_string);
+    if found.is_none() {
+        // Unlike eprintln!, this is shown for tests that pass.
+        let _ = writeln!(std::io::stderr(), "SKIPPED: no C++ compiler with <fuzzer/FuzzedDataProvider.h>; set CXX");
+    }
+    found
+}
+
+fn repo() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// The three builds of a toy harness, in a directory removed on drop.
+struct Harness(PathBuf);
+
+impl Harness {
+    fn build(name: &str) -> Option<Self> {
+        let cxx = compiler()?;
+        let dir = std::env::temp_dir().join(format!("fuzz-worst-case-record-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let harness = Harness(dir);
+
+        let source = repo().join(format!("tests/harness/{name}.cpp"));
+        let rewrite = |args: &[&str]| {
+            succeed(Command::new(env!("CARGO_BIN_EXE_fuzz-worst-case")).args(args).arg(&source).current_dir(&harness.0));
+        };
+        rewrite(&["-o", "rewritten.cpp"]);
+        rewrite(&["--record", "-o", "record.cpp"]);
+
+        let compile = |output: &str, args: &[PathBuf]| {
+            let mut command = Command::new(&cxx);
+            succeed(command.args(["-std=c++17", "-g", "-o", output]).args(args).current_dir(&harness.0));
+        };
+        let main = repo().join("tests/harness/main.cpp");
+        compile("original", &[source.clone(), main.clone()]);
+        compile("rewritten", &["rewritten.cpp".into(), main]);
+        let recorder = repo().join("recorder");
+        let header = recorder.join("recorder.h");
+        compile("record", &["-include".into(), header, "record.cpp".into(), recorder.join("main.cpp")]);
+        Some(harness)
+    }
+
+    /// Generate `input` and `input.rewritten`.
+    fn record(&self, args: &[&str]) -> Output {
+        Command::new(self.0.join("record")).args(["-o", "input"]).args(args).current_dir(&self.0).output().unwrap()
+    }
+
+    /// What one of the builds prints for an input.
+    fn run(&self, build: &str, input: &str) -> String {
+        let out = succeed(Command::new(self.0.join(build)).arg(input).current_dir(&self.0));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// Generate the inputs from a seed, check that both harnesses observe the
+    /// same on theirs, and return that.
+    fn observe(&self, seed: &[u8]) -> String {
+        fs::write(self.0.join("seed"), seed).unwrap();
+        let out = self.record(&["-s", "seed"]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        assert!(stderr(&out).contains("checked: both inputs reproduce"), "{}", stderr(&out));
+        let original = self.run("original", "input");
+        assert_eq!(original, self.run("rewritten", "input.rewritten"));
+        original
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn original_harness_observes_the_pinned_values() {
+    let Some(harness) = Harness::build("values") else { return };
+    let pinned = |string: &str, pick: &str, bytes: &str, unlimited: &str| {
+        format!(
+            "bool 1\nu8 255\nstring{string}\ni16 32767\ni64 9223372036854775807\nu64 18446744073709551615\n\
+             range 1000\nwide 1000000007\nsingle 7\npick {pick}\nbytes{bytes}\nenum 2\n\
+             float 3.4028234663852885981e+38\ndouble 1.7976931348623157081e+308\nfloat range 3\nprobability 1\n\
+             unlimited{unlimited}\nlast 65535\n"
+        )
+    };
+    // Without a seed: an empty string, and zero for the rest.
+    assert_eq!(harness.observe(b""), pinned("", "10", " 00 00 00", ""));
+    // `pick` reads the last byte, the others read from the start.
+    assert_eq!(harness.observe(b"abcdefghi\x02"), pinned(" 61 62 63 64", "30", " 65 66 67", " 68 69"));
+    // A backslash ends a string, and two of them are one character.
+    assert_eq!(harness.observe(b"a\\.bcde\\\\f\x01"), pinned(" 61", "20", " 62 63 64", " 65 5c 66"));
+    // The seed ends within an escape sequence, or within the bytes.
+    assert_eq!(harness.observe(b"abcdefgh\\\x01"), pinned(" 61 62 63 64", "20", " 65 66 67", " 68 5c"));
+    assert_eq!(harness.observe(b"abcde\x01"), pinned(" 61 62 63 64", "20", " 65 00 00", ""));
+}
+
+#[test]
+fn original_harness_follows_the_pinned_control_flow() {
+    let Some(harness) = Harness::build("control_flow") else { return };
+    // 20 iterations of 100 bytes reach the guard before the limit of 50.
+    let end = format!("rounds 300 total {}\n", 2000 + 300 * 255);
+    assert_eq!(harness.observe(b""), format!("{}total 2000\n{end}", "zero 100\n".repeat(20)));
+
+    let seed: Vec<u8> = (0..4000u32).map(|i| (i * i / 7 + i) as u8).collect();
+    let got = harness.observe(&seed);
+    for line in ["zero 100\n", "one 32767\n", "two ", "total 2000\n"] {
+        assert!(got.contains(line), "{got}");
+    }
+    assert!(got.ends_with(&end), "{got}");
+}
+
+#[test]
+fn impossible_input_is_reported() {
+    let Some(harness) = Harness::build("no_exact_input") else { return };
+    let out = harness.record(&[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("input for the original harness is not exact"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("ConsumeRemainingBytes"), "{}", stderr(&out));
+}
+
+#[test]
+fn loop_over_the_remaining_input_ends_with_the_seed() {
+    let Some(harness) = Harness::build("remaining_loop") else { return };
+    assert_eq!(harness.observe(b""), "");
+    assert_eq!(harness.observe(b"abcdefghi"), "abc 32767\ndef 32767\nghi 32767\n");
+}
+
+#[test]
+fn pinned_calls_of_a_second_provider_are_reported() {
+    let Some(harness) = Harness::build("two_providers") else { return };
+    let out = harness.record(&[]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert_eq!(stderr(&out).matches("not the first one over the whole input").count(), 5, "{}", stderr(&out));
+}
+
+#[test]
+fn endless_harness_is_stopped() {
+    let Some(harness) = Harness::build("endless") else { return };
+    let out = harness.record(&["-m", "1000"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("size limit"), "{}", stderr(&out));
+    assert!(!harness.0.join("input").exists());
+}
