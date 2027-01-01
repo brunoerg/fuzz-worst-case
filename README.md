@@ -30,7 +30,7 @@ Options:
 |---|---|
 | `-o, --output <FILE>` | write rewritten harness to `FILE`; refuses if that is the input file |
 | `-i, --in-place` | overwrite the harness, saving the original as `<FILE>.bak`; refuses if that backup already exists |
-| `-q, --quiet` | suppress the change report on stderr |
+| `-q, --quiet` | suppress the change report and warnings on stderr |
 | `-h, --help` | usage |
 
 ## Transformations
@@ -46,12 +46,20 @@ Options:
 | `x.ConsumeProbability<T>()` | `static_cast<T>(1)` | maximum probability |
 | `x.ConsumeEnum<T>()` | `T::kMaxValue` | last enum value |
 
-The receiver name (`fuzzed_data_provider`, `fdp`, `provider`, ...) is detected
-generically — both `.` and `->` access are handled.
+The receiver (`fuzzed_data_provider`, `fdp`, `file->m_provider`, `ns::fdp`, ...)
+is detected generically: any chain of names joined by `.`, `->` or `::` is
+replaced together with the call, also when it spans several lines.
+
+A call from the table that cannot be rewritten safely is left unchanged and
+reported on stderr as `file:line: warning: ...` with the reason. This happens for
+other receivers (`get().ConsumeBool()`, `(*fdp).ConsumeBool()`), an unexpected
+number of arguments, calls in macro definitions, and calls nested in an argument
+that the rewrite keeps. The exit code is still 0.
 
 Other `Consume*` helpers (`ConsumeBytes`, `ConsumeRandomLengthString`,
 `ConsumeDeserializable`, `ConsumeScript`, ...) are **left untouched**: they turn
-raw bytes into structured data and have no obvious scalar worst case.
+raw bytes into structured data and have no obvious scalar worst case. They are
+not reported.
 
 ## How it works
 
@@ -65,7 +73,9 @@ locating and rewriting these calls:
   calls in arguments (`ConsumeIntegralInRange<int>(0, f(g(1,2), 3))`) are
   handled;
 - template argument lists are matched with angle-bracket depth, so nested
-  templates (`ConsumeIntegralInRange<std::map<int,int>::size_type>(...)`) work;
+  templates (`ConsumeIntegralInRange<std::map<int,int>::size_type>(...)`) and
+  `decltype(...)` work, and commas inside them do not split an argument list;
+- preprocessor directives, including macro definitions, are left unchanged;
 - C++14 digit separators (`200'000`, `4'040'000`) are recognised and not
   mistaken for character literals.
 
@@ -76,6 +86,8 @@ locating and rewriting these calls:
   rare cases the slow path is the *minimum* of a range, or a particular
   `CallOneOf` branch. `CallOneOf` selection is intentionally left alone because
   which branch is most expensive is harness-specific.
+- Raw string literals are not recognised as such. One that contains a `"` can
+  confuse the scanner.
 - The rewritten harness is meant for profiling, not for committing.
 
 ## Tests
